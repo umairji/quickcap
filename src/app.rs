@@ -1,0 +1,1351 @@
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use eframe::egui;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbaImage};
+use muda::MenuEvent;
+use tray_icon::{MouseButton, TrayIconEvent};
+
+use crate::capture::{clipboard, ocr, screen};
+use crate::config::{self, AppConfig, ImageFormat};
+use crate::events::{
+    AppEvent, CaptureKind, HotkeyAction, ToastNotification, ToastPayloadKind, TrayVisualState,
+    WorkerCommand,
+};
+use crate::history::{make_entry_id, CaptureHistory, HistoryEntry};
+use crate::hotkeys::HotkeyManager;
+use crate::tray::{SystemTray, TrayCommand};
+use crate::ui::overlay::{OverlayAction, OverlayMode, OverlayState};
+use crate::ui::pin_window::{PinAction, PinnedWindow};
+use crate::ui::rec_hud::{RecHudAction, RecordingHudState};
+use crate::ui::settings::{SettingsAction, SettingsState, SettingsTab};
+use crate::ui::theme;
+use crate::ui::toast::{ActiveToast, ToastAction};
+use crate::video::gif;
+use crate::video::probe::{probe_system, ProbeResult};
+use crate::video::recorder::{ActiveRecorder, RecordingSpec};
+use crate::video::replay::ReplayBuffer;
+use crate::win32;
+
+struct CountdownState {
+    target_time: Instant,
+    total_secs: u32,
+}
+
+pub struct QuickCapApp {
+    config: AppConfig,
+    history: CaptureHistory,
+    probe: ProbeResult,
+    hotkeys: Option<HotkeyManager>,
+    tray: Option<SystemTray>,
+
+    cmd_tx: Sender<WorkerCommand>,
+    event_rx: Receiver<AppEvent>,
+    worker_handle: Option<JoinHandle<()>>,
+
+    overlay: Option<OverlayState>,
+    pins: Vec<PinnedWindow>,
+    toast: Option<ActiveToast>,
+    rec_hud: Option<RecordingHudState>,
+    countdown: Option<CountdownState>,
+    settings_open: bool,
+    settings: SettingsState,
+
+    replay_active: bool,
+    next_id: u64,
+    last_ocr_text: Option<String>,
+    shutting_down: bool,
+    _mutex_guard: Option<win32::MutexGuard>,
+}
+
+impl QuickCapApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        mutex_guard: Option<win32::MutexGuard>,
+    ) -> Self {
+        theme::apply_theme(&cc.egui_ctx);
+        let history = CaptureHistory::load_from(&config::history_path());
+
+        let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
+        let (event_tx, event_rx) = unbounded::<AppEvent>();
+        let worker_handle = std::thread::Builder::new()
+            .name("quickcap-worker".to_string())
+            .spawn(move || worker_loop(cmd_rx, event_tx))
+            .ok();
+
+        let mut settings = SettingsState::new(&config);
+        let hotkeys = match HotkeyManager::new() {
+            Ok(mut mgr) => {
+                settings.hotkey_warnings = mgr.apply_config(&config.hotkeys);
+                Some(mgr)
+            }
+            Err(err) => {
+                tracing::error!("Failed to initialize global hotkeys: {err}");
+                settings.hotkey_warnings = vec![format!("Hotkey init failed: {err}")];
+                None
+            }
+        };
+
+        let tray = match SystemTray::new(&config.hotkeys) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                tracing::error!("Failed to initialize system tray: {err}");
+                None
+            }
+        };
+
+        let _ = cmd_tx.send(WorkerCommand::ProbeSystem {
+            ffmpeg_override: config.video.ffmpeg_path.clone(),
+        });
+
+        Self {
+            config,
+            history,
+            probe: ProbeResult::default(),
+            hotkeys,
+            tray,
+            cmd_tx,
+            event_rx,
+            worker_handle,
+            overlay: None,
+            pins: Vec::new(),
+            toast: None,
+            rec_hud: None,
+            countdown: None,
+            settings_open: false,
+            settings,
+            replay_active: false,
+            next_id: 1,
+            last_ocr_text: None,
+            shutting_down: false,
+            _mutex_guard: mutex_guard,
+        }
+    }
+
+    fn next_uid(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn show_toast(&mut self, mut notif: ToastNotification) {
+        if !self.config.general.show_toast_notifications
+            && !matches!(notif.kind, ToastPayloadKind::Error)
+        {
+            return;
+        }
+        notif.id = self.next_uid();
+        self.toast = Some(ActiveToast::new(
+            notif,
+            self.config.general.toast_duration_secs,
+        ));
+    }
+
+    fn show_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.show_toast(ToastNotification {
+            id: 0,
+            title: title.into(),
+            subtitle: message.into(),
+            file_path: None,
+            history_id: None,
+            image_for_actions: None,
+            kind: ToastPayloadKind::Error,
+        });
+    }
+
+    fn show_info(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.show_toast(ToastNotification {
+            id: 0,
+            title: title.into(),
+            subtitle: message.into(),
+            file_path: None,
+            history_id: None,
+            image_for_actions: None,
+            kind: ToastPayloadKind::Info,
+        });
+    }
+
+    fn sync_tray_state(&mut self) {
+        let state = if self.rec_hud.is_some() {
+            TrayVisualState::Recording
+        } else if self.replay_active {
+            TrayVisualState::ReplayActive
+        } else {
+            TrayVisualState::Idle
+        };
+        if let Some(ref mut tray) = self.tray {
+            tray.set_state(state, &self.config.hotkeys);
+        }
+    }
+
+    fn trigger_hotkey(&mut self, action: HotkeyAction) {
+        match action {
+            HotkeyAction::Fullscreen => self.capture_fullscreen(),
+            HotkeyAction::Region => self.open_overlay(OverlayMode::Screenshot),
+            HotkeyAction::ActiveWindow => self.capture_active_window(),
+            HotkeyAction::DelayedRegion => self.start_delayed_region(),
+            HotkeyAction::OcrRegion => self.open_overlay(OverlayMode::OcrRegion),
+            HotkeyAction::RecordToggle => self.toggle_recording_fullscreen(),
+            HotkeyAction::RecordRegion => self.begin_record_region(),
+            HotkeyAction::SaveReplay => self.save_instant_replay(),
+        }
+    }
+
+    fn capture_fullscreen(&mut self) {
+        match screen::capture_active_monitor() {
+            Ok(frame) => {
+                let _ = self.cmd_tx.send(WorkerCommand::SaveImage {
+                    image: frame.image,
+                    mode: "full".to_string(),
+                    kind: CaptureKind::Screenshot,
+                    format: self.config.capture.default_format,
+                    jpeg_quality: self.config.capture.jpeg_quality,
+                    save_dir: self.config.general.save_dir_screenshots.clone(),
+                    template: self.config.general.filename_template.clone(),
+                    auto_copy: self.config.capture.auto_copy_to_clipboard,
+                    auto_save: self.config.capture.auto_save_to_disk,
+                    pin_after: false,
+                });
+            }
+            Err(err) => self.show_error("Fullscreen Capture Failed", err.to_string()),
+        }
+    }
+
+    fn capture_active_window(&mut self) {
+        match screen::capture_active_window() {
+            Ok(frame) => {
+                let _ = self.cmd_tx.send(WorkerCommand::SaveImage {
+                    image: frame.image,
+                    mode: "window".to_string(),
+                    kind: CaptureKind::Screenshot,
+                    format: self.config.capture.default_format,
+                    jpeg_quality: self.config.capture.jpeg_quality,
+                    save_dir: self.config.general.save_dir_screenshots.clone(),
+                    template: self.config.general.filename_template.clone(),
+                    auto_copy: self.config.capture.auto_copy_to_clipboard,
+                    auto_save: self.config.capture.auto_save_to_disk,
+                    pin_after: false,
+                });
+            }
+            Err(err) => self.show_error("Active Window Capture Failed", err.to_string()),
+        }
+    }
+
+    fn open_overlay(&mut self, mode: OverlayMode) {
+        // Freeze the screen BEFORE opening the overlay window so moving content stops instantaneously.
+        match screen::capture_virtual_desktop() {
+            Ok(frame) => {
+                self.overlay = Some(OverlayState::new(
+                    mode,
+                    frame,
+                    self.config.capture.show_magnifier,
+                ));
+            }
+            Err(err) => self.show_error("Screen Freeze Failed", err.to_string()),
+        }
+    }
+
+    fn start_delayed_region(&mut self) {
+        let secs = self.config.capture.delay_seconds.max(1);
+        self.countdown = Some(CountdownState {
+            target_time: Instant::now() + Duration::from_secs(secs as u64),
+            total_secs: secs,
+        });
+    }
+
+    fn toggle_recording_fullscreen(&mut self) {
+        if self.rec_hud.is_some() {
+            let _ = self.cmd_tx.send(WorkerCommand::StopRecording);
+            return;
+        }
+        if !self.probe.is_ffmpeg_available() {
+            self.show_error(
+                "FFmpeg Not Found",
+                "Install FFmpeg in PATH or set its path in Settings -> Video & Audio.",
+            );
+            self.settings_open = true;
+            self.settings.active_tab = SettingsTab::Video;
+            return;
+        }
+        let filename =
+            config::render_filename(&self.config.general.filename_template, "video", "mp4");
+        let output_path =
+            config::unique_output_path(&self.config.general.save_dir_videos, &filename);
+        let _ = self.cmd_tx.send(WorkerCommand::StartRecording {
+            config: Box::new(self.config.clone()),
+            probe: self.probe.clone(),
+            region: None,
+            output_path,
+            export_gif_after: self.config.video.export_after_record_gif,
+        });
+    }
+
+    fn begin_record_region(&mut self) {
+        if self.rec_hud.is_some() {
+            let _ = self.cmd_tx.send(WorkerCommand::StopRecording);
+            return;
+        }
+        if !self.probe.is_ffmpeg_available() {
+            self.show_error(
+                "FFmpeg Not Found",
+                "Install FFmpeg in PATH or set its path in Settings -> Video & Audio.",
+            );
+            self.settings_open = true;
+            self.settings.active_tab = SettingsTab::Video;
+            return;
+        }
+        self.open_overlay(OverlayMode::RecordRegion);
+    }
+
+    fn save_instant_replay(&mut self) {
+        if !self.replay_active {
+            self.show_info(
+                "Instant Replay Inactive",
+                "Enable Instant Replay in Settings -> Video & Audio first.",
+            );
+            return;
+        }
+        let Some(ffmpeg_path) = self.probe.ffmpeg_path.clone() else {
+            self.show_error(
+                "FFmpeg Not Found",
+                "FFmpeg is required to save Instant Replay.",
+            );
+            return;
+        };
+        let filename =
+            config::render_filename(&self.config.general.filename_template, "replay", "mp4");
+        let output_path =
+            config::unique_output_path(&self.config.general.save_dir_videos, &filename);
+        let _ = self.cmd_tx.send(WorkerCommand::SaveReplay {
+            output_path,
+            ffmpeg_path,
+        });
+    }
+
+    fn add_history_entry(
+        &mut self,
+        path: PathBuf,
+        kind: CaptureKind,
+        mode: String,
+        width: u32,
+        height: u32,
+        file_size: u64,
+    ) -> String {
+        let id = make_entry_id();
+        let entry = HistoryEntry {
+            id: id.clone(),
+            path,
+            kind,
+            mode,
+            width,
+            height,
+            file_size,
+            timestamp: chrono::Local::now(),
+        };
+        self.history
+            .add_entry(entry, self.config.general.max_history_items);
+        if let Err(err) = self.history.save_to(&config::history_path()) {
+            tracing::warn!("Failed to persist history: {err}");
+        }
+        id
+    }
+
+    fn poll_system_events(&mut self, ctx: &egui::Context) {
+        // 1. Global hotkeys (Pressed only!)
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            if event.state == HotKeyState::Pressed {
+                if let Some(action) = self
+                    .hotkeys
+                    .as_ref()
+                    .and_then(|mgr| mgr.lookup_action(event.id))
+                {
+                    self.trigger_hotkey(action);
+                }
+            }
+        }
+
+        // 2. Tray context menu items
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let cmd = self
+                .tray
+                .as_ref()
+                .and_then(|t| t.resolve_menu_id(&event.id));
+            if let Some(cmd) = cmd {
+                match cmd {
+                    TrayCommand::CaptureFullscreen => self.capture_fullscreen(),
+                    TrayCommand::CaptureRegion => self.open_overlay(OverlayMode::Screenshot),
+                    TrayCommand::CaptureActiveWindow => self.capture_active_window(),
+                    TrayCommand::CaptureDelayedRegion => self.start_delayed_region(),
+                    TrayCommand::OcrRegion => self.open_overlay(OverlayMode::OcrRegion),
+                    TrayCommand::ToggleRecording => self.toggle_recording_fullscreen(),
+                    TrayCommand::RecordRegion => self.begin_record_region(),
+                    TrayCommand::SaveReplay => self.save_instant_replay(),
+                    TrayCommand::OpenSettings => {
+                        self.settings_open = true;
+                    }
+                    TrayCommand::OpenCapturesFolder => {
+                        let _ = open::that(&self.config.general.save_dir_screenshots);
+                    }
+                    TrayCommand::Quit => {
+                        self.shutdown_cleanly(ctx);
+                    }
+                }
+            }
+        }
+
+        // 3. Tray double-click opens Settings & History
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                self.settings_open = true;
+            }
+        }
+
+        // 4. Background worker responses
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::ProbeComplete(result) => {
+                    let should_start_replay = self.config.video.replay_enabled
+                        && result.is_ffmpeg_available()
+                        && !self.replay_active;
+                    self.probe = result;
+                    if should_start_replay {
+                        let _ = self.cmd_tx.send(WorkerCommand::StartReplay {
+                            config: Box::new(self.config.clone()),
+                            probe: self.probe.clone(),
+                        });
+                    }
+                }
+                AppEvent::CaptureSaved {
+                    path,
+                    image,
+                    kind,
+                    mode,
+                    copied,
+                    pin_after,
+                    file_size,
+                } => {
+                    let w = image.width();
+                    let h = image.height();
+                    if pin_after {
+                        let pid = self.next_uid();
+                        let offset = self.pins.len();
+                        self.pins
+                            .push(PinnedWindow::new(pid, image.clone(), offset));
+                    }
+                    let history_id = path
+                        .as_ref()
+                        .map(|p| self.add_history_entry(p.clone(), kind, mode, w, h, file_size));
+                    let title = match (path.is_some(), copied) {
+                        (true, true) => "Screenshot Saved & Copied",
+                        (true, false) => "Screenshot Saved",
+                        (false, true) => "Screenshot Copied",
+                        (false, false) => "Screenshot Ready",
+                    };
+                    let subtitle = if file_size > 0 {
+                        format!("{w}×{h} • {}", CaptureHistory::format_size(file_size))
+                    } else {
+                        format!("{w}×{h} px")
+                    };
+                    let thumbnail = make_thumbnail(&image, 128);
+                    self.show_toast(ToastNotification {
+                        id: 0,
+                        title: title.to_string(),
+                        subtitle,
+                        file_path: path,
+                        history_id,
+                        image_for_actions: Some(image),
+                        kind: ToastPayloadKind::Image { thumbnail },
+                    });
+                }
+                AppEvent::TextCopied { label } => {
+                    self.show_info("Copied to Clipboard", label);
+                }
+                AppEvent::OcrComplete { text, char_count } => {
+                    let preview: String =
+                        text.lines().next().unwrap_or("").chars().take(48).collect();
+                    self.last_ocr_text = Some(text);
+                    self.show_toast(ToastNotification {
+                        id: 0,
+                        title: format!("Copied {char_count} chars via OCR"),
+                        subtitle: preview,
+                        file_path: None,
+                        history_id: None,
+                        image_for_actions: None,
+                        kind: ToastPayloadKind::Ocr,
+                    });
+                }
+                AppEvent::OcrEmpty => {
+                    self.show_info("OCR Complete", "No text detected in selected region.");
+                }
+                AppEvent::RecordingStarted {
+                    region,
+                    encoder,
+                    has_audio,
+                } => {
+                    self.rec_hud = Some(RecordingHudState::new(encoder, has_audio, region));
+                    self.sync_tray_state();
+                }
+                AppEvent::RecordingPauseChanged { paused } => {
+                    if let Some(ref mut hud) = self.rec_hud {
+                        hud.set_paused(paused);
+                    }
+                }
+                AppEvent::RecordingMuteChanged { muted } => {
+                    if let Some(ref mut hud) = self.rec_hud {
+                        hud.muted = muted;
+                    }
+                }
+                AppEvent::RecordingStopped {
+                    output_path,
+                    duration_secs,
+                    file_size,
+                    export_gif_after,
+                } => {
+                    self.rec_hud = None;
+                    self.sync_tray_state();
+                    let history_id = self.add_history_entry(
+                        output_path.clone(),
+                        CaptureKind::Video,
+                        "video".to_string(),
+                        0,
+                        0,
+                        file_size,
+                    );
+                    self.show_toast(ToastNotification {
+                        id: 0,
+                        title: "Recording Saved".to_string(),
+                        subtitle: format!(
+                            "{}s • {}",
+                            duration_secs,
+                            CaptureHistory::format_size(file_size)
+                        ),
+                        file_path: Some(output_path.clone()),
+                        history_id: Some(history_id),
+                        image_for_actions: None,
+                        kind: ToastPayloadKind::Video,
+                    });
+                    if export_gif_after {
+                        if let Some(ffmpeg) = self.probe.ffmpeg_path.clone() {
+                            let gif_path = output_path.with_extension("gif");
+                            let _ = self.cmd_tx.send(WorkerCommand::ExportGif {
+                                input_path: output_path,
+                                output_path: gif_path,
+                                fps: self.config.video.gif_fps,
+                                max_width: self.config.video.gif_max_width,
+                                ffmpeg_path: ffmpeg,
+                            });
+                        }
+                    }
+                }
+                AppEvent::RecordingCancelled => {
+                    self.rec_hud = None;
+                    self.sync_tray_state();
+                    self.show_info("Recording Cancelled", "Temporary clip was discarded.");
+                }
+                AppEvent::ClipExported {
+                    output_path,
+                    kind,
+                    file_size,
+                } => {
+                    let history_id = self.add_history_entry(
+                        output_path.clone(),
+                        kind,
+                        kind.label().to_ascii_lowercase(),
+                        0,
+                        0,
+                        file_size,
+                    );
+                    self.show_toast(ToastNotification {
+                        id: 0,
+                        title: format!("{} Exported", kind.label()),
+                        subtitle: CaptureHistory::format_size(file_size),
+                        file_path: Some(output_path),
+                        history_id: Some(history_id),
+                        image_for_actions: None,
+                        kind: ToastPayloadKind::Video,
+                    });
+                }
+                AppEvent::ReplayStateChanged { active } => {
+                    self.replay_active = active;
+                    self.sync_tray_state();
+                }
+                AppEvent::ReplaySaved {
+                    output_path,
+                    file_size,
+                } => {
+                    let history_id = self.add_history_entry(
+                        output_path.clone(),
+                        CaptureKind::Replay,
+                        "replay".to_string(),
+                        0,
+                        0,
+                        file_size,
+                    );
+                    self.show_toast(ToastNotification {
+                        id: 0,
+                        title: "Instant Replay Saved".to_string(),
+                        subtitle: CaptureHistory::format_size(file_size),
+                        file_path: Some(output_path),
+                        history_id: Some(history_id),
+                        image_for_actions: None,
+                        kind: ToastPayloadKind::Video,
+                    });
+                }
+                AppEvent::ErrorNotification { title, message } => self.show_error(title, message),
+            }
+        }
+    }
+
+    fn shutdown_cleanly(&mut self, ctx: &egui::Context) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn show_countdown_viewport(&mut self, ctx: &egui::Context) {
+        let Some(ref cd) = self.countdown else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= cd.target_time {
+            self.countdown = None;
+            self.open_overlay(OverlayMode::Screenshot);
+            return;
+        }
+
+        let remaining = (cd.target_time - now).as_secs_f32().ceil() as u32;
+        let work = win32::get_primary_work_area();
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let size = egui::vec2(170.0, 96.0);
+        let pos = egui::pos2(
+            (work.x as f32 + work.width as f32 * 0.5) / ppp - size.x * 0.5,
+            (work.y as f32 + 60.0) / ppp,
+        );
+        let builder = egui::ViewportBuilder::default()
+            .with_title("QuickCap Countdown")
+            .with_position(pos)
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false);
+
+        let mut cancel = false;
+        let total = cd.total_secs;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("quickcap_countdown"),
+            builder,
+            |vctx, _| {
+                theme::apply_theme(vctx);
+                vctx.request_repaint_after(Duration::from_millis(80));
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                            .stroke(egui::Stroke::new(1.5_f32, theme::ACCENT))
+                            .rounding(theme::pill_rounding())
+                            .inner_margin(egui::Margin::same(12.0)),
+                    )
+                    .show(vctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{remaining}"))
+                                    .size(34.0)
+                                    .strong()
+                                    .color(theme::ACCENT),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("Capturing in {total}s..."))
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if ui.small_button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            },
+        );
+        if cancel {
+            self.countdown = None;
+        }
+    }
+
+    fn handle_settings_actions(&mut self, actions: Vec<SettingsAction>) {
+        for act in actions {
+            match act {
+                SettingsAction::SaveConfig(new_cfg) => {
+                    self.config = *new_cfg;
+                    if let Err(err) = config::save_config(&self.config) {
+                        self.show_error("Config Save Failed", err.to_string());
+                    }
+                    let _ = config::ensure_dirs(&self.config);
+                }
+                SettingsAction::RebindHotkeys => {
+                    if let Some(ref mut mgr) = self.hotkeys {
+                        self.settings.hotkey_warnings = mgr.apply_config(&self.config.hotkeys);
+                    }
+                }
+                SettingsAction::ReprobeFfmpeg(override_path) => {
+                    let _ = self.cmd_tx.send(WorkerCommand::ProbeSystem {
+                        ffmpeg_override: override_path,
+                    });
+                }
+                SettingsAction::SetStartWithWindows(enabled) => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Err(err) = win32::set_start_with_windows(enabled, &exe) {
+                            self.show_error("Startup Setting Failed", err.to_string());
+                        }
+                    }
+                }
+                SettingsAction::ToggleReplay(enabled) => {
+                    if enabled {
+                        if self.probe.is_ffmpeg_available() {
+                            let _ = self.cmd_tx.send(WorkerCommand::StartReplay {
+                                config: Box::new(self.config.clone()),
+                                probe: self.probe.clone(),
+                            });
+                        } else {
+                            self.config.video.replay_enabled = false;
+                            self.show_error(
+                                "FFmpeg Required",
+                                "FFmpeg is needed for Instant Replay.",
+                            );
+                        }
+                    } else {
+                        let _ = self.cmd_tx.send(WorkerCommand::StopReplay);
+                    }
+                }
+                SettingsAction::RecopyEntry(entry) => match image::open(&entry.path) {
+                    Ok(img) => {
+                        let _ = self.cmd_tx.send(WorkerCommand::CopyImage {
+                            image: img.to_rgba8(),
+                        });
+                        self.show_info("Copied", "Image copied back to clipboard.");
+                    }
+                    Err(err) => self.show_error("Copy Failed", err.to_string()),
+                },
+                SettingsAction::PinEntry(entry) => match image::open(&entry.path) {
+                    Ok(img) => {
+                        let pid = self.next_uid();
+                        let offset = self.pins.len();
+                        self.pins
+                            .push(PinnedWindow::new(pid, img.to_rgba8(), offset));
+                    }
+                    Err(err) => self.show_error("Pin Failed", err.to_string()),
+                },
+                SettingsAction::OpenEntry(path) => win32::reveal_in_file_manager(&path),
+                SettingsAction::DeleteEntry(entry) => {
+                    let _ = std::fs::remove_file(&entry.path);
+                    self.history.remove_by_id(&entry.id);
+                    let _ = self.history.save_to(&config::history_path());
+                }
+                SettingsAction::ExportGifFromEntry(video_path) => {
+                    if let Some(ffmpeg) = self.probe.ffmpeg_path.clone() {
+                        let out = video_path.with_extension("gif");
+                        let _ = self.cmd_tx.send(WorkerCommand::ExportGif {
+                            input_path: video_path,
+                            output_path: out,
+                            fps: self.config.video.gif_fps,
+                            max_width: self.config.video.gif_max_width,
+                            ffmpeg_path: ffmpeg,
+                        });
+                    }
+                }
+                SettingsAction::ExportWebpFromEntry(video_path) => {
+                    if let Some(ffmpeg) = self.probe.ffmpeg_path.clone() {
+                        let out = video_path.with_extension("webp");
+                        let _ = self.cmd_tx.send(WorkerCommand::ExportWebp {
+                            input_path: video_path,
+                            output_path: out,
+                            fps: self.config.video.gif_fps,
+                            max_width: self.config.video.gif_max_width,
+                            ffmpeg_path: ffmpeg,
+                        });
+                    }
+                }
+                SettingsAction::ResetDefaults => {
+                    self.config = AppConfig::default();
+                    self.settings.sync_ffmpeg_text(&self.config);
+                    let _ = config::save_config(&self.config);
+                    if let Some(ref mut mgr) = self.hotkeys {
+                        self.settings.hotkey_warnings = mgr.apply_config(&self.config.hotkeys);
+                    }
+                    self.show_info("Settings Reset", "Restored QuickCap default configuration.");
+                }
+                SettingsAction::TriggerCaptureRegion => {
+                    self.open_overlay(OverlayMode::Screenshot);
+                }
+                SettingsAction::Close => {
+                    self.settings_open = false;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for QuickCapApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_system_events(ctx);
+        if self.shutting_down {
+            return;
+        }
+
+        // Countdown viewport for delayed capture
+        self.show_countdown_viewport(ctx);
+
+        // Frozen-screen region selector & annotation overlay
+        if let Some(mut overlay) = self.overlay.take() {
+            match overlay.show(ctx) {
+                Some(OverlayAction::Cancel) => {}
+                Some(OverlayAction::CopyHex(hex)) => {
+                    let _ = self.cmd_tx.send(WorkerCommand::CopyText {
+                        label: format!("Color {hex} copied"),
+                        text: hex,
+                    });
+                    self.overlay = Some(overlay);
+                }
+                Some(OverlayAction::ConfirmScreenshot { image, pin_after }) => {
+                    let _ = self.cmd_tx.send(WorkerCommand::SaveImage {
+                        image,
+                        mode: "region".to_string(),
+                        kind: CaptureKind::Screenshot,
+                        format: self.config.capture.default_format,
+                        jpeg_quality: self.config.capture.jpeg_quality,
+                        save_dir: self.config.general.save_dir_screenshots.clone(),
+                        template: self.config.general.filename_template.clone(),
+                        auto_copy: self.config.capture.auto_copy_to_clipboard,
+                        auto_save: self.config.capture.auto_save_to_disk,
+                        pin_after,
+                    });
+                }
+                Some(OverlayAction::ConfirmOcr { image }) => {
+                    let _ = self.cmd_tx.send(WorkerCommand::RunOcr { image });
+                }
+                Some(OverlayAction::ConfirmRecordRegion { global_rect }) => {
+                    let filename = config::render_filename(
+                        &self.config.general.filename_template,
+                        "video",
+                        "mp4",
+                    );
+                    let output_path =
+                        config::unique_output_path(&self.config.general.save_dir_videos, &filename);
+                    let _ = self.cmd_tx.send(WorkerCommand::StartRecording {
+                        config: Box::new(self.config.clone()),
+                        probe: self.probe.clone(),
+                        region: Some(global_rect),
+                        output_path,
+                        export_gif_after: self.config.video.export_after_record_gif,
+                    });
+                }
+                None => {
+                    self.overlay = Some(overlay);
+                }
+            }
+        }
+
+        // Pinned always-on-top screenshot windows
+        let mut keep_pins = Vec::with_capacity(self.pins.len());
+        let mut pin_actions = Vec::new();
+        for mut pin in self.pins.drain(..) {
+            match pin.show(ctx) {
+                Some(PinAction::Close) => {}
+                Some(act) => {
+                    pin_actions.push(act);
+                    keep_pins.push(pin);
+                }
+                None => keep_pins.push(pin),
+            }
+        }
+        self.pins = keep_pins;
+        for act in pin_actions {
+            match act {
+                PinAction::CopyImage(img) => {
+                    let _ = self.cmd_tx.send(WorkerCommand::CopyImage { image: img });
+                }
+                PinAction::SaveAs(img) => {
+                    let default_name = config::render_filename(
+                        &self.config.general.filename_template,
+                        "pin",
+                        self.config.capture.default_format.extension(),
+                    );
+                    if let Some(target) = win32::save_image_dialog(
+                        &self.config.general.save_dir_screenshots,
+                        &default_name,
+                    ) {
+                        if let Err(err) =
+                            save_rgba_to_path(&img, &target, self.config.capture.jpeg_quality)
+                        {
+                            self.show_error("Save Failed", err.to_string());
+                        } else {
+                            self.show_info("Saved", format!("Saved to {}", target.display()));
+                        }
+                    }
+                }
+                PinAction::Close => {}
+            }
+        }
+
+        // Floating recording HUD & region border
+        if let Some(ref mut hud) = self.rec_hud {
+            if let Some(act) = hud.show(ctx) {
+                match act {
+                    RecHudAction::TogglePause => {
+                        let _ = self.cmd_tx.send(WorkerCommand::TogglePauseRecording);
+                    }
+                    RecHudAction::ToggleMute => {
+                        let _ = self.cmd_tx.send(WorkerCommand::ToggleMuteRecording);
+                    }
+                    RecHudAction::Stop => {
+                        let _ = self.cmd_tx.send(WorkerCommand::StopRecording);
+                    }
+                    RecHudAction::Cancel => {
+                        let _ = self.cmd_tx.send(WorkerCommand::CancelRecording);
+                    }
+                }
+            }
+        }
+
+        // Floating Toast notification
+        if let Some(mut toast) = self.toast.take() {
+            match toast.show(ctx) {
+                Some(ToastAction::Dismiss) => {}
+                Some(ToastAction::Copy) => {
+                    if let Some(img) = toast.notification.image_for_actions.clone() {
+                        let _ = self.cmd_tx.send(WorkerCommand::CopyImage { image: img });
+                    } else if let Some(text) = self.last_ocr_text.clone() {
+                        let _ = self.cmd_tx.send(WorkerCommand::CopyText {
+                            text,
+                            label: "OCR text copied".to_string(),
+                        });
+                    }
+                }
+                Some(ToastAction::Pin) => {
+                    if let Some(img) = toast.notification.image_for_actions.clone() {
+                        let pid = self.next_uid();
+                        let offset = self.pins.len();
+                        self.pins.push(PinnedWindow::new(pid, img, offset));
+                    }
+                }
+                Some(ToastAction::OpenFolder(path)) => win32::reveal_in_file_manager(&path),
+                Some(ToastAction::Delete { path, history_id }) => {
+                    if let Some(p) = path {
+                        let _ = std::fs::remove_file(&p);
+                        self.history.remove_by_path(&p);
+                    }
+                    if let Some(id) = history_id {
+                        self.history.remove_by_id(&id);
+                    }
+                    let _ = self.history.save_to(&config::history_path());
+                }
+                None => self.toast = Some(toast),
+            }
+        }
+
+        // Tabbed History & Settings window
+        if self.settings_open {
+            let actions = self.settings.show(
+                ctx,
+                &mut self.config,
+                &self.history,
+                &self.probe,
+                self.replay_active,
+            );
+            self.handle_settings_actions(actions);
+        }
+
+        // Quiet idle polling for global hotkeys & tray events (~0% CPU)
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.shutting_down {
+            self.shutting_down = true;
+            let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+            if let Some(handle) = self.worker_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
+    let mut recorder: Option<ActiveRecorder> = None;
+    let mut replay: Option<ReplayBuffer> = None;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::ProbeSystem { ffmpeg_override } => {
+                let result = probe_system(ffmpeg_override.as_deref());
+                let _ = event_tx.send(AppEvent::ProbeComplete(result));
+            }
+            WorkerCommand::SaveImage {
+                image,
+                mode,
+                kind,
+                format,
+                jpeg_quality,
+                save_dir,
+                template,
+                auto_copy,
+                auto_save,
+                pin_after,
+            } => {
+                let mut copied = false;
+                if auto_copy {
+                    match clipboard::copy_image_to_clipboard(&image) {
+                        Ok(()) => copied = true,
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Clipboard Copy Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+
+                let mut saved_path = None;
+                let mut file_size = 0u64;
+                if auto_save {
+                    let filename = config::render_filename(&template, &mode, format.extension());
+                    let path = config::unique_output_path(&save_dir, &filename);
+                    match save_image_with_format(&image, &path, format, jpeg_quality) {
+                        Ok(sz) => {
+                            saved_path = Some(path);
+                            file_size = sz;
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Save Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+
+                let _ = event_tx.send(AppEvent::CaptureSaved {
+                    path: saved_path,
+                    image,
+                    kind,
+                    mode,
+                    copied,
+                    pin_after,
+                    file_size,
+                });
+            }
+            WorkerCommand::CopyImage { image } => {
+                if let Err(err) = clipboard::copy_image_to_clipboard(&image) {
+                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                        title: "Clipboard Copy Failed".to_string(),
+                        message: err.to_string(),
+                    });
+                }
+            }
+            WorkerCommand::CopyText { text, label } => {
+                match clipboard::copy_text_to_clipboard(&text) {
+                    Ok(()) => {
+                        let _ = event_tx.send(AppEvent::TextCopied { label });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                            title: "Clipboard Copy Failed".to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            WorkerCommand::RunOcr { image } => match ocr::extract_text_from_image(&image) {
+                Ok(text) if text.trim().is_empty() => {
+                    let _ = event_tx.send(AppEvent::OcrEmpty);
+                }
+                Ok(text) => {
+                    let char_count = text.chars().count();
+                    let _ = clipboard::copy_text_to_clipboard(&text);
+                    let _ = event_tx.send(AppEvent::OcrComplete { text, char_count });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                        title: "OCR Failed".to_string(),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerCommand::StartRecording {
+                config,
+                probe,
+                region,
+                output_path,
+                export_gif_after,
+            } => {
+                if recorder.is_some() {
+                    continue;
+                }
+                match RecordingSpec::from_config(
+                    &config.video,
+                    &probe,
+                    region,
+                    output_path.clone(),
+                    export_gif_after,
+                )
+                .and_then(ActiveRecorder::start)
+                {
+                    Ok(active) => {
+                        let encoder = active.spec.encoder.clone();
+                        let has_audio = active.spec.has_audio();
+                        let rec_region = active.spec.region;
+                        recorder = Some(active);
+                        let _ = event_tx.send(AppEvent::RecordingStarted {
+                            region: rec_region,
+                            encoder,
+                            has_audio,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                            title: "Recording Failed".to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            WorkerCommand::TogglePauseRecording => {
+                if let Some(ref mut rec) = recorder {
+                    match rec.toggle_pause() {
+                        Ok(paused) => {
+                            let _ = event_tx.send(AppEvent::RecordingPauseChanged { paused });
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Pause Toggle Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            WorkerCommand::ToggleMuteRecording => {
+                if let Some(ref mut rec) = recorder {
+                    match rec.toggle_mute() {
+                        Ok(muted) => {
+                            let _ = event_tx.send(AppEvent::RecordingMuteChanged { muted });
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Mute Toggle Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            WorkerCommand::StopRecording => {
+                if let Some(rec) = recorder.take() {
+                    match rec.stop() {
+                        Ok((output_path, duration_secs, file_size, export_gif_after)) => {
+                            let _ = event_tx.send(AppEvent::RecordingStopped {
+                                output_path,
+                                duration_secs,
+                                file_size,
+                                export_gif_after,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::RecordingCancelled);
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Recording Finalization Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            WorkerCommand::CancelRecording => {
+                if let Some(rec) = recorder.take() {
+                    rec.cancel();
+                    let _ = event_tx.send(AppEvent::RecordingCancelled);
+                }
+            }
+            WorkerCommand::ExportGif {
+                input_path,
+                output_path,
+                fps,
+                max_width,
+                ffmpeg_path,
+            } => match gif::export_gif(&ffmpeg_path, &input_path, &output_path, fps, max_width) {
+                Ok((path, file_size)) => {
+                    let _ = event_tx.send(AppEvent::ClipExported {
+                        output_path: path,
+                        kind: CaptureKind::Gif,
+                        file_size,
+                    });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                        title: "GIF Export Failed".to_string(),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerCommand::ExportWebp {
+                input_path,
+                output_path,
+                fps,
+                max_width,
+                ffmpeg_path,
+            } => match gif::export_webp(&ffmpeg_path, &input_path, &output_path, fps, max_width) {
+                Ok((path, file_size)) => {
+                    let _ = event_tx.send(AppEvent::ClipExported {
+                        output_path: path,
+                        kind: CaptureKind::Webp,
+                        file_size,
+                    });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                        title: "WebP Export Failed".to_string(),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerCommand::StartReplay { config, probe } => {
+                if let Some(existing) = replay.take() {
+                    existing.stop();
+                }
+                match ReplayBuffer::start(&config.video, &probe) {
+                    Ok(buf) => {
+                        replay = Some(buf);
+                        let _ = event_tx.send(AppEvent::ReplayStateChanged { active: true });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(AppEvent::ReplayStateChanged { active: false });
+                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                            title: "Instant Replay Failed".to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            WorkerCommand::StopReplay => {
+                if let Some(buf) = replay.take() {
+                    buf.stop();
+                }
+                let _ = event_tx.send(AppEvent::ReplayStateChanged { active: false });
+            }
+            WorkerCommand::SaveReplay {
+                output_path,
+                ffmpeg_path,
+            } => {
+                if let Some(ref buf) = replay {
+                    match buf.save_snapshot(&ffmpeg_path, &output_path) {
+                        Ok((path, file_size)) => {
+                            let _ = event_tx.send(AppEvent::ReplaySaved {
+                                output_path: path,
+                                file_size,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                                title: "Save Replay Failed".to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                        title: "Instant Replay Inactive".to_string(),
+                        message: "Start Instant Replay in Settings first.".to_string(),
+                    });
+                }
+            }
+            WorkerCommand::Shutdown => {
+                if let Some(rec) = recorder.take() {
+                    let _ = rec.stop();
+                }
+                if let Some(buf) = replay.take() {
+                    buf.stop();
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn save_image_with_format(
+    img: &RgbaImage,
+    path: &Path,
+    format: ImageFormat,
+    jpeg_quality: u8,
+) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("Failed to create output directory")?;
+    }
+    match format {
+        ImageFormat::Png => {
+            img.save_with_format(path, image::ImageFormat::Png)
+                .context("Failed to encode PNG")?;
+        }
+        ImageFormat::Jpeg => {
+            let rgb = image::DynamicImage::ImageRgba8(img.clone()).into_rgb8();
+            let file = std::fs::File::create(path).context("Failed to create JPEG file")?;
+            let encoder = JpegEncoder::new_with_quality(file, jpeg_quality.clamp(1, 100));
+            encoder
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .context("Failed to encode JPEG")?;
+        }
+        ImageFormat::Webp => {
+            img.save_with_format(path, image::ImageFormat::WebP)
+                .context("Failed to encode WebP")?;
+        }
+    }
+    Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+}
+
+fn save_rgba_to_path(img: &RgbaImage, path: &Path, jpeg_quality: u8) -> Result<u64> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let format = match ext.as_str() {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        _ => ImageFormat::Png,
+    };
+    save_image_with_format(img, path, format, jpeg_quality)
+}
+
+fn make_thumbnail(img: &RgbaImage, max_dim: u32) -> RgbaImage {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return RgbaImage::new(64, 64);
+    }
+    let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
+    let tw = (w as f32 * scale).round().max(1.0) as u32;
+    let th = (h as f32 * scale).round().max(1.0) as u32;
+    image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle)
+}

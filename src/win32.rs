@@ -1,0 +1,391 @@
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::events::ScreenRect;
+
+/// RAII guard that releases the Windows single-instance named mutex when dropped.
+pub struct MutexGuard {
+    #[cfg(windows)]
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(windows)]
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Enables Per-Monitor V2 DPI awareness so physical monitor capture pixels match UI coordinates.
+pub fn enable_per_monitor_dpi_awareness() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        if let Err(err) = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        {
+            tracing::debug!("SetProcessDpiAwarenessContext returned: {err}");
+        }
+    }
+}
+
+/// Acquires a named system mutex. Returns `None` if another instance already owns it.
+pub fn acquire_single_instance_mutex(name: &str) -> Option<MutexGuard> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide_name = HSTRING::from(name);
+        match CreateMutexW(None, false, &wide_name) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(MutexGuard {
+                    handle: Some(handle),
+                })
+            }
+            Err(err) => {
+                tracing::warn!("CreateMutexW failed: {err}; proceeding without lock");
+                Some(MutexGuard { handle: None })
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Some(MutexGuard {})
+    }
+}
+
+/// Returns the visible bounding box of the foreground window using DWM extended frame bounds
+/// to strip invisible Windows 10/11 drop-shadow margins.
+pub fn get_foreground_window_rect() -> Option<ScreenRect> {
+    #[cfg(windows)]
+    unsafe {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+
+        let mut rect = RECT::default();
+        let dwm_result = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        );
+
+        if dwm_result.is_err() && GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        Some(ScreenRect {
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns current mouse cursor position in physical screen coordinates.
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns the primary monitor work area (excluding taskbar) in physical pixels.
+pub fn get_primary_work_area() -> ScreenRect {
+    #[cfg(windows)]
+    unsafe {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+
+        let mut rect = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return ScreenRect {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(1) as u32,
+                height: (rect.bottom - rect.top).max(1) as u32,
+            };
+        }
+        ScreenRect {
+            x: 0,
+            y: 0,
+            width: GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+            height: GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        }
+    }
+}
+
+/// Excludes a window handle from desktop capture via `WDA_EXCLUDEFROMCAPTURE`.
+pub fn exclude_window_from_capture(hwnd: isize) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+
+        SetWindowDisplayAffinity(HWND(hwnd as *mut c_void), WDA_EXCLUDEFROMCAPTURE)?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Ok(())
+    }
+}
+
+/// Finds a top-level window by exact title and applies `WDA_EXCLUDEFROMCAPTURE` plus optional
+/// click-through / tool-window extended styles.
+pub fn configure_overlay_window_by_title(
+    title: &str,
+    exclude_capture: bool,
+    click_through: bool,
+    no_activate: bool,
+) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+
+        let wide_title = HSTRING::from(title);
+        let Ok(hwnd) = FindWindowW(None, &wide_title) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+
+        if exclude_capture {
+            let _ = exclude_window_from_capture(hwnd.0 as isize);
+        }
+
+        let mut ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        ex_style |= WS_EX_TOOLWINDOW.0 as i32;
+        if no_activate {
+            ex_style |= WS_EX_NOACTIVATE.0 as i32;
+        }
+        if click_through {
+            ex_style |= (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32;
+        }
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, exclude_capture, click_through, no_activate);
+        false
+    }
+}
+
+/// Registers or removes QuickCap from Windows HKCU Run startup registry key.
+pub fn set_start_with_windows(enabled: bool, exe_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use anyhow::Context;
+        use windows::core::{w, HSTRING};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_SZ,
+        };
+
+        let mut key = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if status.is_err() {
+            return Err(anyhow::anyhow!(
+                "Failed to open HKCU Run registry key: {status:?}"
+            ));
+        }
+
+        let value_name = w!("QuickCap");
+        let res = if enabled {
+            let quoted = format!("\"{}\"", exe_path.display());
+            let wide: Vec<u16> = HSTRING::from(quoted)
+                .as_wide()
+                .iter()
+                .copied()
+                .chain([0])
+                .collect();
+            let byte_len = wide.len() * std::mem::size_of::<u16>();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len);
+            RegSetValueExW(key, value_name, 0, REG_SZ, Some(bytes))
+        } else {
+            let _ = RegDeleteValueW(key, value_name);
+            windows::Win32::Foundation::ERROR_SUCCESS
+        };
+
+        let _ = RegCloseKey(key);
+        if res != windows::Win32::Foundation::ERROR_SUCCESS {
+            return Err(anyhow::anyhow!(
+                "Failed to update startup registry value: {res:?}"
+            ))
+            .context("Registry write failed");
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, exe_path);
+        Ok(())
+    }
+}
+
+/// Checks whether QuickCap is currently registered in HKCU Run.
+pub fn is_start_with_windows_enabled() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        };
+
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut size = 0u32;
+        let status = RegQueryValueExW(key, w!("QuickCap"), None, None, None, Some(&mut size));
+        let _ = RegCloseKey(key);
+        status == windows::Win32::Foundation::ERROR_SUCCESS && size > 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Opens a native folder picker dialog on Windows.
+pub fn pick_folder(initial: Option<&Path>) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = initial {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = initial;
+        None
+    }
+}
+
+/// Opens a native Save File dialog on Windows for exporting PNG/JPEG/WebP screenshots.
+pub fn save_image_dialog(initial_dir: &Path, default_name: &str) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        rfd::FileDialog::new()
+            .set_directory(initial_dir)
+            .set_file_name(default_name)
+            .add_filter("PNG Image", &["png"])
+            .add_filter("JPEG Image", &["jpg", "jpeg"])
+            .add_filter("WebP Image", &["webp"])
+            .save_file()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (initial_dir, default_name);
+        None
+    }
+}
+
+/// Opens Explorer highlighting the given file (or opens the parent directory fallback).
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let arg = format!("/select,{}", path.display());
+        let _ = std::process::Command::new("explorer")
+            .arg(arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = open::that(parent);
+        }
+    }
+}
