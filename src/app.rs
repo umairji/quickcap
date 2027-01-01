@@ -13,8 +13,8 @@ use tray_icon::{MouseButton, TrayIconEvent};
 use crate::capture::{clipboard, ocr, screen};
 use crate::config::{self, AppConfig, ImageFormat};
 use crate::events::{
-    AppEvent, CaptureKind, HotkeyAction, ToastNotification, ToastPayloadKind, TrayVisualState,
-    WorkerCommand,
+    forward_wake_event, AppEvent, CaptureKind, HotkeyAction, MainThreadWakeEvent,
+    ToastNotification, ToastPayloadKind, TrayVisualState, WorkerCommand,
 };
 use crate::history::{make_entry_id, CaptureHistory, HistoryEntry};
 use crate::hotkeys::HotkeyManager;
@@ -45,6 +45,7 @@ pub struct QuickCapApp {
 
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<AppEvent>,
+    wake_rx: Receiver<MainThreadWakeEvent>,
     worker_handle: Option<JoinHandle<()>>,
 
     overlay: Option<OverlayState>,
@@ -73,9 +74,10 @@ impl QuickCapApp {
 
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (event_tx, event_rx) = unbounded::<AppEvent>();
+        let worker_ctx = cc.egui_ctx.clone();
         let worker_handle = std::thread::Builder::new()
             .name("quickcap-worker".to_string())
-            .spawn(move || worker_loop(cmd_rx, event_tx))
+            .spawn(move || worker_loop(cmd_rx, event_tx, worker_ctx))
             .ok();
 
         let mut settings = SettingsState::new(&config);
@@ -99,6 +101,60 @@ impl QuickCapApp {
             }
         };
 
+        // Dedicated blocking event listener wakes the hidden root viewport on demand so
+        // Windows offscreen repaint throttling never starves global hotkeys or tray events.
+        let (wake_tx, wake_rx) = unbounded::<MainThreadWakeEvent>();
+        let pump_ctx = cc.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("quickcap-event-pump".into())
+            .spawn(move || {
+                let hk_rx = GlobalHotKeyEvent::receiver();
+                let menu_rx = MenuEvent::receiver();
+                let tray_rx = TrayIconEvent::receiver();
+
+                loop {
+                    crossbeam_channel::select! {
+                        recv(hk_rx) -> msg => {
+                            match msg {
+                                Ok(ev) => {
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::Hotkey(ev), || {
+                                        pump_ctx.request_repaint();
+                                    }) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        recv(menu_rx) -> msg => {
+                            match msg {
+                                Ok(ev) => {
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayMenu(ev), || {
+                                        pump_ctx.request_repaint();
+                                    }) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        recv(tray_rx) -> msg => {
+                            match msg {
+                                Ok(ev) => {
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayIcon(ev), || {
+                                        pump_ctx.request_repaint();
+                                    }) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn quickcap-event-pump thread");
+
         let _ = cmd_tx.send(WorkerCommand::ProbeSystem {
             ffmpeg_override: config.video.ffmpeg_path.clone(),
         });
@@ -111,6 +167,7 @@ impl QuickCapApp {
             tray,
             cmd_tx,
             event_rx,
+            wake_rx,
             worker_handle,
             overlay: None,
             pins: Vec::new(),
@@ -183,15 +240,27 @@ impl QuickCapApp {
         }
     }
 
-    fn trigger_hotkey(&mut self, action: HotkeyAction) {
+    fn open_settings(&mut self, ctx: &egui::Context, tab: Option<SettingsTab>) {
+        self.settings_open = true;
+        if let Some(t) = tab {
+            self.settings.active_tab = t;
+        }
+        self.settings.request_focus();
+        let vid = SettingsState::viewport_id();
+        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(vid);
+        ctx.request_repaint();
+    }
+
+    fn trigger_hotkey(&mut self, ctx: &egui::Context, action: HotkeyAction) {
         match action {
             HotkeyAction::Fullscreen => self.capture_fullscreen(),
-            HotkeyAction::Region => self.open_overlay(OverlayMode::Screenshot),
+            HotkeyAction::Region => self.open_overlay(ctx, OverlayMode::Screenshot),
             HotkeyAction::ActiveWindow => self.capture_active_window(),
             HotkeyAction::DelayedRegion => self.start_delayed_region(),
-            HotkeyAction::OcrRegion => self.open_overlay(OverlayMode::OcrRegion),
-            HotkeyAction::RecordToggle => self.toggle_recording_fullscreen(),
-            HotkeyAction::RecordRegion => self.begin_record_region(),
+            HotkeyAction::OcrRegion => self.open_overlay(ctx, OverlayMode::OcrRegion),
+            HotkeyAction::RecordToggle => self.toggle_recording_fullscreen(ctx),
+            HotkeyAction::RecordRegion => self.begin_record_region(ctx),
             HotkeyAction::SaveReplay => self.save_instant_replay(),
         }
     }
@@ -236,7 +305,7 @@ impl QuickCapApp {
         }
     }
 
-    fn open_overlay(&mut self, mode: OverlayMode) {
+    fn open_overlay(&mut self, ctx: &egui::Context, mode: OverlayMode) {
         // Freeze the screen BEFORE opening the overlay window so moving content stops instantaneously.
         match screen::capture_virtual_desktop() {
             Ok(frame) => {
@@ -245,6 +314,9 @@ impl QuickCapApp {
                     frame,
                     self.config.capture.show_magnifier,
                 ));
+                let vid = OverlayState::viewport_id();
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+                ctx.request_repaint_of(vid);
             }
             Err(err) => self.show_error("Screen Freeze Failed", err.to_string()),
         }
@@ -258,7 +330,7 @@ impl QuickCapApp {
         });
     }
 
-    fn toggle_recording_fullscreen(&mut self) {
+    fn toggle_recording_fullscreen(&mut self, ctx: &egui::Context) {
         if self.rec_hud.is_some() {
             let _ = self.cmd_tx.send(WorkerCommand::StopRecording);
             return;
@@ -268,8 +340,7 @@ impl QuickCapApp {
                 "FFmpeg Not Found",
                 "Install FFmpeg in PATH or set its path in Settings -> Video & Audio.",
             );
-            self.settings_open = true;
-            self.settings.active_tab = SettingsTab::Video;
+            self.open_settings(ctx, Some(SettingsTab::Video));
             return;
         }
         let filename =
@@ -285,7 +356,7 @@ impl QuickCapApp {
         });
     }
 
-    fn begin_record_region(&mut self) {
+    fn begin_record_region(&mut self, ctx: &egui::Context) {
         if self.rec_hud.is_some() {
             let _ = self.cmd_tx.send(WorkerCommand::StopRecording);
             return;
@@ -295,11 +366,10 @@ impl QuickCapApp {
                 "FFmpeg Not Found",
                 "Install FFmpeg in PATH or set its path in Settings -> Video & Audio.",
             );
-            self.settings_open = true;
-            self.settings.active_tab = SettingsTab::Video;
+            self.open_settings(ctx, Some(SettingsTab::Video));
             return;
         }
-        self.open_overlay(OverlayMode::RecordRegion);
+        self.open_overlay(ctx, OverlayMode::RecordRegion);
     }
 
     fn save_instant_replay(&mut self) {
@@ -356,56 +426,62 @@ impl QuickCapApp {
     }
 
     fn poll_system_events(&mut self, ctx: &egui::Context) {
-        // 1. Global hotkeys (Pressed only!)
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state == HotKeyState::Pressed {
-                if let Some(action) = self
-                    .hotkeys
-                    .as_ref()
-                    .and_then(|mgr| mgr.lookup_action(event.id))
-                {
-                    self.trigger_hotkey(action);
-                }
-            }
-        }
-
-        // 2. Tray context menu items
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let cmd = self
-                .tray
-                .as_ref()
-                .and_then(|t| t.resolve_menu_id(&event.id));
-            if let Some(cmd) = cmd {
-                match cmd {
-                    TrayCommand::CaptureFullscreen => self.capture_fullscreen(),
-                    TrayCommand::CaptureRegion => self.open_overlay(OverlayMode::Screenshot),
-                    TrayCommand::CaptureActiveWindow => self.capture_active_window(),
-                    TrayCommand::CaptureDelayedRegion => self.start_delayed_region(),
-                    TrayCommand::OcrRegion => self.open_overlay(OverlayMode::OcrRegion),
-                    TrayCommand::ToggleRecording => self.toggle_recording_fullscreen(),
-                    TrayCommand::RecordRegion => self.begin_record_region(),
-                    TrayCommand::SaveReplay => self.save_instant_replay(),
-                    TrayCommand::OpenSettings => {
-                        self.settings_open = true;
-                    }
-                    TrayCommand::OpenCapturesFolder => {
-                        let _ = open::that(&self.config.general.save_dir_screenshots);
-                    }
-                    TrayCommand::Quit => {
-                        self.shutdown_cleanly(ctx);
+        // Drain hotkey & tray events forwarded by the dedicated background listener thread.
+        while let Ok(wake_ev) = self.wake_rx.try_recv() {
+            match wake_ev {
+                MainThreadWakeEvent::Hotkey(event) => {
+                    if event.state == HotKeyState::Pressed {
+                        if let Some(action) = self
+                            .hotkeys
+                            .as_ref()
+                            .and_then(|mgr| mgr.lookup_action(event.id))
+                        {
+                            self.trigger_hotkey(ctx, action);
+                        }
                     }
                 }
-            }
-        }
-
-        // 3. Tray double-click opens Settings & History
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } = event
-            {
-                self.settings_open = true;
+                MainThreadWakeEvent::TrayMenu(event) => {
+                    let cmd = self
+                        .tray
+                        .as_ref()
+                        .and_then(|t| t.resolve_menu_id(&event.id));
+                    if let Some(cmd) = cmd {
+                        match cmd {
+                            TrayCommand::CaptureFullscreen => self.capture_fullscreen(),
+                            TrayCommand::CaptureRegion => {
+                                self.open_overlay(ctx, OverlayMode::Screenshot)
+                            }
+                            TrayCommand::CaptureActiveWindow => self.capture_active_window(),
+                            TrayCommand::CaptureDelayedRegion => self.start_delayed_region(),
+                            TrayCommand::OcrRegion => {
+                                self.open_overlay(ctx, OverlayMode::OcrRegion)
+                            }
+                            TrayCommand::ToggleRecording => self.toggle_recording_fullscreen(ctx),
+                            TrayCommand::RecordRegion => self.begin_record_region(ctx),
+                            TrayCommand::SaveReplay => self.save_instant_replay(),
+                            TrayCommand::OpenSettings => {
+                                self.open_settings(ctx, None);
+                            }
+                            TrayCommand::OpenCapturesFolder => {
+                                win32::open_folder_detached(
+                                    self.config.general.save_dir_screenshots.clone(),
+                                );
+                            }
+                            TrayCommand::Quit => {
+                                self.shutdown_cleanly(ctx);
+                            }
+                        }
+                    }
+                }
+                MainThreadWakeEvent::TrayIcon(event) => {
+                    if let TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        self.open_settings(ctx, None);
+                    }
+                }
             }
         }
 
@@ -624,7 +700,7 @@ impl QuickCapApp {
         let now = Instant::now();
         if now >= cd.target_time {
             self.countdown = None;
-            self.open_overlay(OverlayMode::Screenshot);
+            self.open_overlay(ctx, OverlayMode::Screenshot);
             return;
         }
 
@@ -686,7 +762,7 @@ impl QuickCapApp {
         }
     }
 
-    fn handle_settings_actions(&mut self, actions: Vec<SettingsAction>) {
+    fn handle_settings_actions(&mut self, ctx: &egui::Context, actions: Vec<SettingsAction>) {
         for act in actions {
             match act {
                 SettingsAction::SaveConfig(new_cfg) => {
@@ -749,7 +825,7 @@ impl QuickCapApp {
                     }
                     Err(err) => self.show_error("Pin Failed", err.to_string()),
                 },
-                SettingsAction::OpenEntry(path) => win32::reveal_in_file_manager(&path),
+                SettingsAction::OpenEntry(path) => win32::reveal_file_in_explorer_detached(path),
                 SettingsAction::DeleteEntry(entry) => {
                     let _ = std::fs::remove_file(&entry.path);
                     self.history.remove_by_id(&entry.id);
@@ -789,7 +865,7 @@ impl QuickCapApp {
                     self.show_info("Settings Reset", "Restored QuickCap default configuration.");
                 }
                 SettingsAction::TriggerCaptureRegion => {
-                    self.open_overlay(OverlayMode::Screenshot);
+                    self.open_overlay(ctx, OverlayMode::Screenshot);
                 }
                 SettingsAction::Close => {
                     self.settings_open = false;
@@ -946,7 +1022,9 @@ impl eframe::App for QuickCapApp {
                         self.pins.push(PinnedWindow::new(pid, img, offset));
                     }
                 }
-                Some(ToastAction::OpenFolder(path)) => win32::reveal_in_file_manager(&path),
+                Some(ToastAction::OpenFolder(path)) => {
+                    win32::reveal_file_in_explorer_detached(path)
+                }
                 Some(ToastAction::Delete { path, history_id }) => {
                     if let Some(p) = path {
                         let _ = std::fs::remove_file(&p);
@@ -970,11 +1048,16 @@ impl eframe::App for QuickCapApp {
                 &self.probe,
                 self.replay_active,
             );
-            self.handle_settings_actions(actions);
+            self.handle_settings_actions(ctx, actions);
         }
 
-        // Quiet idle polling for global hotkeys & tray events (~0% CPU)
-        ctx.request_repaint_after(Duration::from_millis(50));
+        // Event-driven wakeup is handled by `quickcap-event-pump` and `worker_loop`.
+        // Keep a low-frequency fallback only while active timers are ticking.
+        let has_active_timers =
+            self.toast.is_some() || self.rec_hud.is_some() || self.countdown.is_some();
+        if has_active_timers {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -988,7 +1071,15 @@ impl eframe::App for QuickCapApp {
     }
 }
 
-fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
+fn worker_loop(
+    cmd_rx: Receiver<WorkerCommand>,
+    event_tx: Sender<AppEvent>,
+    egui_ctx: egui::Context,
+) {
+    let send_event = |ev: AppEvent| {
+        let _ = event_tx.send(ev);
+        egui_ctx.request_repaint();
+    };
     let mut recorder: Option<ActiveRecorder> = None;
     let mut replay: Option<ReplayBuffer> = None;
 
@@ -996,7 +1087,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
         match cmd {
             WorkerCommand::ProbeSystem { ffmpeg_override } => {
                 let result = probe_system(ffmpeg_override.as_deref());
-                let _ = event_tx.send(AppEvent::ProbeComplete(result));
+                send_event(AppEvent::ProbeComplete(result));
             }
             WorkerCommand::SaveImage {
                 image,
@@ -1015,7 +1106,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                     match clipboard::copy_image_to_clipboard(&image) {
                         Ok(()) => copied = true,
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Clipboard Copy Failed".to_string(),
                                 message: err.to_string(),
                             });
@@ -1034,7 +1125,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                             file_size = sz;
                         }
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Save Failed".to_string(),
                                 message: err.to_string(),
                             });
@@ -1042,7 +1133,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                     }
                 }
 
-                let _ = event_tx.send(AppEvent::CaptureSaved {
+                send_event(AppEvent::CaptureSaved {
                     path: saved_path,
                     image,
                     kind,
@@ -1054,7 +1145,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
             }
             WorkerCommand::CopyImage { image } => {
                 if let Err(err) = clipboard::copy_image_to_clipboard(&image) {
-                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                    send_event(AppEvent::ErrorNotification {
                         title: "Clipboard Copy Failed".to_string(),
                         message: err.to_string(),
                     });
@@ -1063,10 +1154,10 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
             WorkerCommand::CopyText { text, label } => {
                 match clipboard::copy_text_to_clipboard(&text) {
                     Ok(()) => {
-                        let _ = event_tx.send(AppEvent::TextCopied { label });
+                        send_event(AppEvent::TextCopied { label });
                     }
                     Err(err) => {
-                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                        send_event(AppEvent::ErrorNotification {
                             title: "Clipboard Copy Failed".to_string(),
                             message: err.to_string(),
                         });
@@ -1075,15 +1166,15 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
             }
             WorkerCommand::RunOcr { image } => match ocr::extract_text_from_image(&image) {
                 Ok(text) if text.trim().is_empty() => {
-                    let _ = event_tx.send(AppEvent::OcrEmpty);
+                    send_event(AppEvent::OcrEmpty);
                 }
                 Ok(text) => {
                     let char_count = text.chars().count();
                     let _ = clipboard::copy_text_to_clipboard(&text);
-                    let _ = event_tx.send(AppEvent::OcrComplete { text, char_count });
+                    send_event(AppEvent::OcrComplete { text, char_count });
                 }
                 Err(err) => {
-                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                    send_event(AppEvent::ErrorNotification {
                         title: "OCR Failed".to_string(),
                         message: err.to_string(),
                     });
@@ -1113,14 +1204,14 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                         let has_audio = active.spec.has_audio();
                         let rec_region = active.spec.region;
                         recorder = Some(active);
-                        let _ = event_tx.send(AppEvent::RecordingStarted {
+                        send_event(AppEvent::RecordingStarted {
                             region: rec_region,
                             encoder,
                             has_audio,
                         });
                     }
                     Err(err) => {
-                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                        send_event(AppEvent::ErrorNotification {
                             title: "Recording Failed".to_string(),
                             message: err.to_string(),
                         });
@@ -1131,10 +1222,10 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 if let Some(ref mut rec) = recorder {
                     match rec.toggle_pause() {
                         Ok(paused) => {
-                            let _ = event_tx.send(AppEvent::RecordingPauseChanged { paused });
+                            send_event(AppEvent::RecordingPauseChanged { paused });
                         }
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Pause Toggle Failed".to_string(),
                                 message: err.to_string(),
                             });
@@ -1146,10 +1237,10 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 if let Some(ref mut rec) = recorder {
                     match rec.toggle_mute() {
                         Ok(muted) => {
-                            let _ = event_tx.send(AppEvent::RecordingMuteChanged { muted });
+                            send_event(AppEvent::RecordingMuteChanged { muted });
                         }
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Mute Toggle Failed".to_string(),
                                 message: err.to_string(),
                             });
@@ -1161,7 +1252,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 if let Some(rec) = recorder.take() {
                     match rec.stop() {
                         Ok((output_path, duration_secs, file_size, export_gif_after)) => {
-                            let _ = event_tx.send(AppEvent::RecordingStopped {
+                            send_event(AppEvent::RecordingStopped {
                                 output_path,
                                 duration_secs,
                                 file_size,
@@ -1169,8 +1260,8 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                             });
                         }
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::RecordingCancelled);
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::RecordingCancelled);
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Recording Finalization Failed".to_string(),
                                 message: err.to_string(),
                             });
@@ -1181,7 +1272,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
             WorkerCommand::CancelRecording => {
                 if let Some(rec) = recorder.take() {
                     rec.cancel();
-                    let _ = event_tx.send(AppEvent::RecordingCancelled);
+                    send_event(AppEvent::RecordingCancelled);
                 }
             }
             WorkerCommand::ExportGif {
@@ -1192,14 +1283,14 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 ffmpeg_path,
             } => match gif::export_gif(&ffmpeg_path, &input_path, &output_path, fps, max_width) {
                 Ok((path, file_size)) => {
-                    let _ = event_tx.send(AppEvent::ClipExported {
+                    send_event(AppEvent::ClipExported {
                         output_path: path,
                         kind: CaptureKind::Gif,
                         file_size,
                     });
                 }
                 Err(err) => {
-                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                    send_event(AppEvent::ErrorNotification {
                         title: "GIF Export Failed".to_string(),
                         message: err.to_string(),
                     });
@@ -1213,14 +1304,14 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 ffmpeg_path,
             } => match gif::export_webp(&ffmpeg_path, &input_path, &output_path, fps, max_width) {
                 Ok((path, file_size)) => {
-                    let _ = event_tx.send(AppEvent::ClipExported {
+                    send_event(AppEvent::ClipExported {
                         output_path: path,
                         kind: CaptureKind::Webp,
                         file_size,
                     });
                 }
                 Err(err) => {
-                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                    send_event(AppEvent::ErrorNotification {
                         title: "WebP Export Failed".to_string(),
                         message: err.to_string(),
                     });
@@ -1233,11 +1324,11 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 match ReplayBuffer::start(&config.video, &probe) {
                     Ok(buf) => {
                         replay = Some(buf);
-                        let _ = event_tx.send(AppEvent::ReplayStateChanged { active: true });
+                        send_event(AppEvent::ReplayStateChanged { active: true });
                     }
                     Err(err) => {
-                        let _ = event_tx.send(AppEvent::ReplayStateChanged { active: false });
-                        let _ = event_tx.send(AppEvent::ErrorNotification {
+                        send_event(AppEvent::ReplayStateChanged { active: false });
+                        send_event(AppEvent::ErrorNotification {
                             title: "Instant Replay Failed".to_string(),
                             message: err.to_string(),
                         });
@@ -1248,7 +1339,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 if let Some(buf) = replay.take() {
                     buf.stop();
                 }
-                let _ = event_tx.send(AppEvent::ReplayStateChanged { active: false });
+                send_event(AppEvent::ReplayStateChanged { active: false });
             }
             WorkerCommand::SaveReplay {
                 output_path,
@@ -1257,20 +1348,20 @@ fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<AppEvent>) {
                 if let Some(ref buf) = replay {
                     match buf.save_snapshot(&ffmpeg_path, &output_path) {
                         Ok((path, file_size)) => {
-                            let _ = event_tx.send(AppEvent::ReplaySaved {
+                            send_event(AppEvent::ReplaySaved {
                                 output_path: path,
                                 file_size,
                             });
                         }
                         Err(err) => {
-                            let _ = event_tx.send(AppEvent::ErrorNotification {
+                            send_event(AppEvent::ErrorNotification {
                                 title: "Save Replay Failed".to_string(),
                                 message: err.to_string(),
                             });
                         }
                     }
                 } else {
-                    let _ = event_tx.send(AppEvent::ErrorNotification {
+                    send_event(AppEvent::ErrorNotification {
                         title: "Instant Replay Inactive".to_string(),
                         message: "Start Instant Replay in Settings first.".to_string(),
                     });

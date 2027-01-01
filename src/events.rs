@@ -251,6 +251,28 @@ pub enum AppEvent {
     },
 }
 
+/// System hotkey and tray events forwarded from the dedicated background listener thread
+/// so the main `eframe` UI thread wakes on demand without timer-polling starvation.
+#[derive(Debug)]
+pub enum MainThreadWakeEvent {
+    Hotkey(global_hotkey::GlobalHotKeyEvent),
+    TrayMenu(muda::MenuEvent),
+    TrayIcon(tray_icon::TrayIconEvent),
+}
+
+/// Sends an event through a channel and invokes `on_wake` if delivery succeeded.
+/// Returns `false` when the receiver has been dropped so listener threads can exit cleanly.
+pub fn forward_wake_event<T, F>(tx: &crossbeam_channel::Sender<T>, event: T, on_wake: F) -> bool
+where
+    F: FnOnce(),
+{
+    if tx.send(event).is_err() {
+        return false;
+    }
+    on_wake();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +322,25 @@ mod tests {
         .with_even_dimensions();
         assert_eq!(tiny.width, 2);
         assert_eq!(tiny.height, 2);
+    }
+
+    #[test]
+    fn forward_wake_event_delivers_and_wakes() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut woke = false;
+        let ok = forward_wake_event(&tx, 42u32, || woke = true);
+        assert!(ok);
+        assert!(woke);
+        assert_eq!(rx.try_recv().ok(), Some(42));
+    }
+
+    #[test]
+    fn forward_wake_event_returns_false_when_closed() {
+        let (tx, rx) = crossbeam_channel::unbounded::<u32>();
+        drop(rx);
+        let mut woke = false;
+        let ok = forward_wake_event(&tx, 7u32, || woke = true);
+        assert!(!ok);
+        assert!(!woke);
     }
 }

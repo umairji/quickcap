@@ -1,6 +1,6 @@
 [package]
 name = "quickcap"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight, native Windows screenshot, annotation, OCR, and hardware-accelerated video recorder."
 license = "MIT"
@@ -32,6 +32,9 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crossbeam-channel = "0.5"
+
+# Non-Windows fallback folder launcher
+[target.'cfg(not(windows))'.dependencies]
 open = "5.3"
 
 # Windows Native APIs (DPI, DWM bounds, WDA_EXCLUDEFROMCAPTURE, Mutex, Registry, OCR, Dialogs)

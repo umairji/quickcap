@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -370,22 +370,129 @@ pub fn save_image_dialog(initial_dir: &Path, default_name: &str) -> Option<std::
     }
 }
 
-/// Opens Explorer highlighting the given file (or opens the parent directory fallback).
-pub fn reveal_in_file_manager(path: &Path) {
+/// Formats the raw `explorer.exe` `/select,"<path>"` argument so spaces in paths are preserved.
+#[cfg(any(windows, test))]
+pub fn format_explorer_select_arg(path: &Path) -> String {
+    let normalized = path.display().to_string().replace('/', "\\");
+    format!("/select,\"{normalized}\"")
+}
+
+/// Returns the non-empty parent directory for a file path, if present.
+fn resolve_parent_folder(path: &Path) -> Option<PathBuf> {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+fn open_folder_now(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer")
-            .arg(arg)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::process::{Command, Stdio};
+
+        if let Err(err) = Command::new("explorer.exe")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            tracing::warn!(
+                "Failed to launch explorer.exe for {}: {err}",
+                path.display()
+            );
+        }
     }
+
     #[cfg(not(windows))]
     {
-        if let Some(parent) = path.parent() {
-            let _ = open::that(parent);
+        if let Err(err) = open::that_detached(path) {
+            tracing::warn!("Failed to open folder {}: {err}", path.display());
         }
+    }
+}
+
+/// Opens a folder in the OS file manager on a detached background thread so the UI never blocks.
+pub fn open_folder_detached(path: PathBuf) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("quickcap-shell-open".into())
+        .spawn(move || open_folder_now(&path))
+    {
+        tracing::warn!("Failed to spawn quickcap-shell-open thread: {err}");
+    }
+}
+
+/// Reveals a file in Windows Explorer (or falls back to its parent folder) on a detached thread.
+pub fn reveal_file_in_explorer_detached(path: PathBuf) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("quickcap-shell-open".into())
+        .spawn(move || {
+            if path.exists() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    use std::process::{Command, Stdio};
+
+                    let raw = format_explorer_select_arg(&path);
+                    if let Err(err) = Command::new("explorer.exe")
+                        .raw_arg(raw)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        tracing::warn!(
+                            "Failed to reveal {} in explorer.exe: {err}",
+                            path.display()
+                        );
+                    }
+                    return;
+                }
+
+                #[cfg(not(windows))]
+                {
+                    if let Some(parent) = resolve_parent_folder(&path) {
+                        open_folder_now(&parent);
+                    }
+                    return;
+                }
+            }
+
+            if let Some(parent) = resolve_parent_folder(&path) {
+                open_folder_now(&parent);
+            }
+        })
+    {
+        tracing::warn!("Failed to spawn quickcap-shell-open thread: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_arg_quotes_paths_with_spaces_and_normalizes_slashes() {
+        let win_path = Path::new(r"C:\Users\Test User\Pictures\QuickCap\shot 1.png");
+        assert_eq!(
+            format_explorer_select_arg(win_path),
+            r#"/select,"C:\Users\Test User\Pictures\QuickCap\shot 1.png""#
+        );
+
+        let mixed_path = Path::new("C:/Users/Test/QuickCap/cap.png");
+        assert_eq!(
+            format_explorer_select_arg(mixed_path),
+            r#"/select,"C:\Users\Test\QuickCap\cap.png""#
+        );
+    }
+
+    #[test]
+    fn resolve_parent_folder_skips_empty_parent() {
+        assert_eq!(resolve_parent_folder(Path::new("capture.png")), None);
+        assert_eq!(
+            resolve_parent_folder(Path::new("captures/capture.png")),
+            Some(PathBuf::from("captures"))
+        );
     }
 }

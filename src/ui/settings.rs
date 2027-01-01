@@ -68,6 +68,7 @@ pub struct SettingsState {
     pub hotkey_warnings: Vec<String>,
     thumb_cache: HashMap<String, Option<TextureHandle>>,
     ffmpeg_path_text: String,
+    needs_focus: bool,
 }
 
 impl SettingsState {
@@ -84,7 +85,12 @@ impl SettingsState {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            needs_focus: false,
         }
+    }
+
+    pub fn request_focus(&mut self) {
+        self.needs_focus = true;
     }
 
     pub fn sync_ffmpeg_text(&mut self, cfg: &AppConfig) {
@@ -104,13 +110,13 @@ impl SettingsState {
         &mut self,
         ctx: &egui::Context,
         entry: &HistoryEntry,
-    ) -> Option<egui::TextureId> {
+    ) -> Option<(egui::TextureId, Vec2)> {
         if !matches!(entry.kind, CaptureKind::Screenshot) {
             return None;
         }
         if !self.thumb_cache.contains_key(&entry.id) {
             let loaded = image::open(&entry.path).ok().map(|img| {
-                let thumb = img.thumbnail(220, 140).to_rgba8();
+                let thumb = img.thumbnail(360, 220).to_rgba8();
                 let ci = ColorImage::from_rgba_unmultiplied(
                     [thumb.width() as usize, thumb.height() as usize],
                     thumb.as_raw(),
@@ -125,7 +131,7 @@ impl SettingsState {
         }
         self.thumb_cache
             .get(&entry.id)
-            .and_then(|opt| opt.as_ref().map(|t| t.id()))
+            .and_then(|opt| opt.as_ref().map(|t| (t.id(), t.size_vec2())))
     }
 
     pub fn show(
@@ -141,10 +147,15 @@ impl SettingsState {
             .with_title("QuickCap — History & Settings")
             .with_inner_size(Vec2::new(860.0, 620.0))
             .with_min_inner_size(Vec2::new(680.0, 480.0))
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_active(true);
 
         root_ctx.show_viewport_immediate(Self::viewport_id(), builder, |ctx, _class| {
             theme::apply_theme(ctx);
+            if self.needs_focus {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.needs_focus = false;
+            }
             if ctx.input(|i| i.viewport().close_requested()) {
                 actions.push(SettingsAction::Close);
                 return;
@@ -307,104 +318,164 @@ impl SettingsState {
             return;
         }
 
-        let avail_w = ui.available_width();
-        let cols = ((avail_w / 260.0).floor() as usize).max(1);
-        let card_w = ((avail_w - (cols as f32 - 1.0) * 12.0) / cols as f32).max(210.0);
+        const MIN_CARD_WIDTH: f32 = 270.0;
+        const CARD_SPACING: f32 = 12.0;
+        let (cols, card_width) =
+            compute_history_grid(ui.available_width(), MIN_CARD_WIDTH, CARD_SPACING);
+        let today = chrono::Local::now().date_naive();
 
         for row in filtered.chunks(cols) {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = CARD_SPACING;
                 for entry in row {
-                    let thumb_id = self.load_thumbnail(ctx, entry);
+                    let thumb = self.load_thumbnail(ctx, entry);
+                    let inner_w = (card_width - 20.0).max(200.0);
+                    let thumb_h = (inner_w * 9.0 / 16.0).clamp(110.0, 160.0);
+
                     egui::Frame::none()
                         .fill(theme::PANEL_BG)
                         .stroke(Stroke::new(1.0_f32, theme::BORDER))
                         .rounding(theme::card_rounding())
                         .inner_margin(egui::Margin::same(10.0))
                         .show(ui, |ui| {
-                            ui.set_width(card_w - 20.0);
-                            let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(card_w - 20.0, 120.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(
-                                rect,
-                                theme::button_rounding(),
-                                theme::SURFACE_BG,
-                            );
-                            if let Some(tid) = thumb_id {
-                                ui.painter().image(
-                                    tid,
-                                    rect.shrink(2.0),
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                // Section 1: Fixed 16:9 thumbnail container
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, thumb_h),
+                                    egui::Sense::hover(),
                                 );
-                            } else {
-                                let badge_color = match entry.kind {
-                                    CaptureKind::Video | CaptureKind::Replay => theme::DANGER,
-                                    CaptureKind::Gif | CaptureKind::Webp => theme::SUCCESS,
-                                    _ => theme::ACCENT,
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::Rounding::same(6.0),
+                                    Color32::from_rgb(11, 17, 32), // #0B1120
+                                );
+                                if let Some((tid, tex_size)) = thumb {
+                                    let draw_rect =
+                                        fit_rect_aspect_ratio(rect.shrink(4.0), tex_size);
+                                    ui.painter().image(
+                                        tid,
+                                        draw_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let badge = match entry.kind {
+                                        CaptureKind::Video | CaptureKind::Replay => "MP4",
+                                        CaptureKind::Gif => "GIF",
+                                        CaptureKind::Webp => "WEBP",
+                                        CaptureKind::Screenshot => "IMG",
+                                    };
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        badge,
+                                        egui::FontId::proportional(16.0),
+                                        theme::ACCENT,
+                                    );
+                                }
+
+                                // Section 2: Clean two-line metadata (filename + secondary details)
+                                ui.add_space(8.0);
+                                let fname = entry
+                                    .path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("capture");
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fname)
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(fname);
+
+                                ui.add_space(2.0);
+                                let time_str = if entry.timestamp.date_naive() == today {
+                                    entry.timestamp.format("%I:%M %p").to_string()
+                                } else {
+                                    entry.timestamp.format("%b %d %H:%M").to_string()
                                 };
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    entry.kind.label(),
-                                    egui::FontId::proportional(16.0),
-                                    badge_color,
-                                );
-                            }
-                            ui.add_space(6.0);
-                            let fname = entry
-                                .path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("capture");
-                            ui.label(egui::RichText::new(fname).strong().size(12.5));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} • {} • {}",
-                                    entry.timestamp.format("%Y-%m-%d %H:%M"),
+                                let meta_text = format!(
+                                    "{time_str} • {} • {}",
                                     CaptureHistory::format_size(entry.file_size),
-                                    entry.mode
-                                ))
-                                .size(11.0)
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if entry.kind == CaptureKind::Screenshot {
-                                    if ui.small_button("Copy").clicked() {
-                                        actions.push(SettingsAction::RecopyEntry((*entry).clone()));
+                                    format_mode_label(&entry.mode),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(meta_text)
+                                            .small()
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+
+                                // Section 3: Non-wrapping action buttons
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    if entry.kind == CaptureKind::Screenshot {
+                                        if ui.small_button("Copy").clicked() {
+                                            actions.push(SettingsAction::RecopyEntry(
+                                                (*entry).clone(),
+                                            ));
+                                        }
+                                        if ui.small_button("Pin").clicked() {
+                                            actions
+                                                .push(SettingsAction::PinEntry((*entry).clone()));
+                                        }
+                                    } else if matches!(
+                                        entry.kind,
+                                        CaptureKind::Video | CaptureKind::Replay
+                                    ) && probe.is_ffmpeg_available()
+                                    {
+                                        if ui
+                                            .small_button("GIF")
+                                            .on_hover_text("Export video as animated GIF")
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::ExportGifFromEntry(
+                                                entry.path.clone(),
+                                            ));
+                                        }
+                                        if ui
+                                            .small_button("WebP")
+                                            .on_hover_text("Export video as animated WebP")
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::ExportWebpFromEntry(
+                                                entry.path.clone(),
+                                            ));
+                                        }
                                     }
-                                    if ui.small_button("Pin").clicked() {
-                                        actions.push(SettingsAction::PinEntry((*entry).clone()));
+                                    if ui.small_button("Open").clicked() {
+                                        actions.push(SettingsAction::OpenEntry(entry.path.clone()));
                                     }
-                                } else if matches!(
-                                    entry.kind,
-                                    CaptureKind::Video | CaptureKind::Replay
-                                ) && probe.is_ffmpeg_available()
-                                {
-                                    if ui.small_button("Export GIF").clicked() {
-                                        actions.push(SettingsAction::ExportGifFromEntry(
-                                            entry.path.clone(),
-                                        ));
-                                    }
-                                    if ui.small_button("WebP").clicked() {
-                                        actions.push(SettingsAction::ExportWebpFromEntry(
-                                            entry.path.clone(),
-                                        ));
-                                    }
-                                }
-                                if ui.small_button("Open").clicked() {
-                                    actions.push(SettingsAction::OpenEntry(entry.path.clone()));
-                                }
-                                if ui.small_button("Delete").clicked() {
-                                    actions.push(SettingsAction::DeleteEntry((*entry).clone()));
-                                }
+                                    ui.scope(|ui| {
+                                        let hovered = &mut ui.visuals_mut().widgets.hovered;
+                                        hovered.bg_stroke = Stroke::new(1.0_f32, theme::DANGER);
+                                        hovered.bg_fill =
+                                            Color32::from_rgba_unmultiplied(239, 68, 68, 45);
+                                        hovered.fg_stroke = Stroke::new(1.0_f32, theme::DANGER);
+                                        if ui.small_button("Delete").clicked() {
+                                            actions.push(SettingsAction::DeleteEntry(
+                                                (*entry).clone(),
+                                            ));
+                                        }
+                                    });
+                                });
                             });
                         });
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(CARD_SPACING);
         }
     }
 
@@ -601,7 +672,7 @@ impl SettingsState {
                     }
                 }
                 if ui.small_button("Open").clicked() {
-                    let _ = open::that(&cfg.general.save_dir_screenshots);
+                    win32::open_folder_detached(cfg.general.save_dir_screenshots.clone());
                 }
             });
 
@@ -619,7 +690,7 @@ impl SettingsState {
                     }
                 }
                 if ui.small_button("Open").clicked() {
-                    let _ = open::that(&cfg.general.save_dir_videos);
+                    win32::open_folder_detached(cfg.general.save_dir_videos.clone());
                 }
             });
 
@@ -951,7 +1022,7 @@ impl SettingsState {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.button("Open Config Directory").clicked() {
-                    let _ = open::that(config::app_data_dir());
+                    win32::open_folder_detached(config::app_data_dir());
                 }
                 if ui.button("Reset All Settings to Defaults").clicked() {
                     actions.push(SettingsAction::ResetDefaults);
@@ -983,6 +1054,42 @@ impl SettingsState {
     }
 }
 
+/// Computes `(column_count, card_width)` for the History card grid while reserving a 12px
+/// scrollbar gutter so the rightmost column never clips.
+pub fn compute_history_grid(
+    available_width: f32,
+    min_card_width: f32,
+    spacing: f32,
+) -> (usize, f32) {
+    let usable = (available_width - 12.0).max(min_card_width);
+    let cols = (((usable + spacing) / (min_card_width + spacing)).floor() as usize).clamp(1, 4);
+    let card_width = ((usable - spacing * (cols.saturating_sub(1)) as f32) / cols as f32)
+        .floor()
+        .max(220.0);
+    (cols, card_width)
+}
+
+/// Centers `content_size` inside `container` while preserving its aspect ratio.
+fn fit_rect_aspect_ratio(container: Rect, content_size: Vec2) -> Rect {
+    if content_size.x <= 0.0 || content_size.y <= 0.0 {
+        return container;
+    }
+    let scale = (container.width() / content_size.x).min(container.height() / content_size.y);
+    let fitted = Vec2::new(
+        (content_size.x * scale).max(1.0),
+        (content_size.y * scale).max(1.0),
+    );
+    Rect::from_center_size(container.center(), fitted)
+}
+
+fn format_mode_label(mode: &str) -> String {
+    let mut chars = mode.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Capture".to_string(),
+    }
+}
+
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(theme::PANEL_BG)
@@ -990,4 +1097,59 @@ fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         .rounding(theme::card_rounding())
         .inner_margin(egui::Margin::same(16.0))
         .show(ui, add_contents);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_grid_wide_window_uses_four_columns_without_overflow() {
+        let avail = 1400.0;
+        let spacing = 12.0;
+        let (cols, card_w) = compute_history_grid(avail, 270.0, spacing);
+        assert_eq!(cols, 4);
+        let total = cols as f32 * card_w + (cols - 1) as f32 * spacing;
+        assert!(total <= avail, "total {total} exceeded {avail}");
+    }
+
+    #[test]
+    fn history_grid_medium_window_uses_three_columns_without_overflow() {
+        let avail = 950.0;
+        let spacing = 12.0;
+        let (cols, card_w) = compute_history_grid(avail, 270.0, spacing);
+        assert_eq!(cols, 3);
+        let total = cols as f32 * card_w + (cols - 1) as f32 * spacing;
+        assert!(total <= avail, "total {total} exceeded {avail}");
+    }
+
+    #[test]
+    fn history_grid_narrow_window_clamps_to_single_column() {
+        let (cols, card_w) = compute_history_grid(400.0, 270.0, 12.0);
+        assert_eq!(cols, 1);
+        assert!(card_w <= 400.0);
+        assert!(card_w >= 220.0);
+    }
+
+    #[test]
+    fn fit_rect_preserves_aspect_ratio_for_wide_and_tall_captures() {
+        let container = Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 135.0));
+
+        let wide = fit_rect_aspect_ratio(container, Vec2::new(3840.0, 1080.0));
+        assert!((wide.width() - 240.0).abs() < 0.01);
+        assert!((wide.height() - 67.5).abs() < 0.01);
+        assert!((wide.center().y - container.center().y).abs() < 0.01);
+
+        let tall = fit_rect_aspect_ratio(container, Vec2::new(400.0, 800.0));
+        assert!((tall.height() - 135.0).abs() < 0.01);
+        assert!((tall.width() - 67.5).abs() < 0.01);
+        assert!((tall.center().x - container.center().x).abs() < 0.01);
+    }
+
+    #[test]
+    fn format_mode_label_capitalizes_mode() {
+        assert_eq!(format_mode_label("full"), "Full");
+        assert_eq!(format_mode_label("region"), "Region");
+        assert_eq!(format_mode_label(""), "Capture");
+    }
 }
