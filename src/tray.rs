@@ -132,6 +132,10 @@ impl SystemTray {
         })
     }
 
+    pub fn open_folder_menu_id(&self) -> MenuId {
+        self.ids.open_folder.clone()
+    }
+
     pub fn resolve_menu_id(&self, id: &MenuId) -> Option<TrayCommand> {
         if *id == self.ids.fullscreen {
             Some(TrayCommand::CaptureFullscreen)

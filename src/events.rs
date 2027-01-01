@@ -192,6 +192,10 @@ pub enum WorkerCommand {
         output_path: PathBuf,
         ffmpeg_path: PathBuf,
     },
+    LoadThumbnail {
+        entry_id: String,
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -244,6 +248,10 @@ pub enum AppEvent {
     ReplaySaved {
         output_path: PathBuf,
         file_size: u64,
+    },
+    ThumbnailReady {
+        entry_id: String,
+        image: Option<RgbaImage>,
     },
     ErrorNotification {
         title: String,

@@ -81,15 +81,15 @@ fn main() -> eframe::Result<()> {
         tracing::warn!("Could not ensure output directories: {err}");
     }
 
-    // Keep the root viewport technically visible to DWM as an invisible 1x1 offscreen tool
-    // window so Windows never stalls WM_PAINT / RedrawRequested delivery (emilk/egui#5229).
+    // Keep the root viewport technically visible at [0, 0] (1x1 px) without OpenGL transparency;
+    // win32::configure_root_host_window applies WS_EX_LAYERED + LWA_ALPHA=0 so it is invisible and
+    // click-through at the OS level while DWM never treats it as occluded.
     let viewport = egui::ViewportBuilder::default()
         .with_title(win32::ROOT_WINDOW_TITLE)
         .with_visible(true)
         .with_decorations(false)
-        .with_transparent(true)
         .with_inner_size([1.0, 1.0])
-        .with_position([-32000.0, -32000.0])
+        .with_position([0.0, 0.0])
         .with_taskbar(false)
         .with_mouse_passthrough(true)
         .with_active(false);

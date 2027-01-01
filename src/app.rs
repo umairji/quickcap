@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ pub struct QuickCapApp {
     root_hwnd: Arc<AtomicIsize>,
     root_initialized: bool,
     toast_needs_wake: bool,
+    screenshots_dir: Arc<RwLock<PathBuf>>,
 
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<AppEvent>,
@@ -78,6 +79,7 @@ impl QuickCapApp {
         theme::apply_theme(&cc.egui_ctx);
         let history = CaptureHistory::load_from(&config::history_path());
         let root_hwnd = Arc::new(AtomicIsize::new(0));
+        let screenshots_dir = Arc::new(RwLock::new(config.general.save_dir_screenshots.clone()));
 
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (event_tx, event_rx) = unbounded::<AppEvent>();
@@ -108,12 +110,15 @@ impl QuickCapApp {
                 None
             }
         };
+        let open_folder_id = tray.as_ref().map(SystemTray::open_folder_menu_id);
 
-        // Dedicated blocking event listener posts WM_NULL to QuickCapRootHost and requests an
-        // egui repaint on demand so Windows never starves global hotkeys or tray events.
+        // Dedicated blocking event listener invalidates QuickCapRootHost, posts WM_NULL, and
+        // requests an egui repaint on demand. "Open Captures Folder" runs directly here so
+        // Explorer launches instantaneously without waiting for the UI thread.
         let (wake_tx, wake_rx) = unbounded::<MainThreadWakeEvent>();
         let pump_ctx = cc.egui_ctx.clone();
         let pump_root_hwnd = Arc::clone(&root_hwnd);
+        let pump_screenshots_dir = Arc::clone(&screenshots_dir);
         std::thread::Builder::new()
             .name("quickcap-event-pump".into())
             .spawn(move || {
@@ -146,6 +151,19 @@ impl QuickCapApp {
                         recv(menu_rx) -> msg => {
                             match msg {
                                 Ok(ev) => {
+                                    if open_folder_id.as_ref().is_some_and(|id| *id == ev.id) {
+                                        let dir = pump_screenshots_dir
+                                            .read()
+                                            .map(|p| p.clone())
+                                            .unwrap_or_else(|e| e.into_inner().clone());
+                                        tracing::info!(
+                                            menu_id = ?ev.id,
+                                            dir = %dir.display(),
+                                            "Opening captures folder directly from event pump"
+                                        );
+                                        win32::open_folder_detached(dir);
+                                        continue;
+                                    }
                                     tracing::info!(
                                         menu_id = ?ev.id,
                                         "Event pump received tray menu event"
@@ -185,6 +203,7 @@ impl QuickCapApp {
             root_hwnd,
             root_initialized: false,
             toast_needs_wake: false,
+            screenshots_dir,
             cmd_tx,
             event_rx,
             wake_rx,
@@ -729,6 +748,12 @@ impl QuickCapApp {
                         kind: ToastPayloadKind::Video,
                     });
                 }
+                AppEvent::ThumbnailReady { entry_id, image } => {
+                    self.settings.set_thumbnail(ctx, entry_id, image);
+                    if self.settings_open {
+                        ctx.request_repaint_of(SettingsState::viewport_id());
+                    }
+                }
                 AppEvent::ErrorNotification { title, message } => self.show_error(title, message),
             }
         }
@@ -821,6 +846,13 @@ impl QuickCapApp {
             match act {
                 SettingsAction::SaveConfig(new_cfg) => {
                     self.config = *new_cfg;
+                    {
+                        let mut dir = self
+                            .screenshots_dir
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *dir = self.config.general.save_dir_screenshots.clone();
+                    }
                     if let Err(err) = config::save_config(&self.config) {
                         self.show_error("Config Save Failed", err.to_string());
                     }
@@ -883,6 +915,7 @@ impl QuickCapApp {
                 SettingsAction::DeleteEntry(entry) => {
                     let _ = std::fs::remove_file(&entry.path);
                     self.history.remove_by_id(&entry.id);
+                    self.settings.remove_thumbnail(&entry.id);
                     let _ = self.history.save_to(&config::history_path());
                 }
                 SettingsAction::ExportGifFromEntry(video_path) => {
@@ -909,8 +942,20 @@ impl QuickCapApp {
                         });
                     }
                 }
+                SettingsAction::RequestThumbnail { entry_id, path } => {
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCommand::LoadThumbnail { entry_id, path });
+                }
                 SettingsAction::ResetDefaults => {
                     self.config = AppConfig::default();
+                    {
+                        let mut dir = self
+                            .screenshots_dir
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *dir = self.config.general.save_dir_screenshots.clone();
+                    }
                     self.settings.sync_ffmpeg_text(&self.config);
                     let _ = config::save_config(&self.config);
                     if let Some(ref mut mgr) = self.hotkeys {
@@ -1117,6 +1162,7 @@ impl eframe::App for QuickCapApp {
                     }
                     if let Some(id) = history_id {
                         self.history.remove_by_id(&id);
+                        self.settings.remove_thumbnail(&id);
                     }
                     let _ = self.history.save_to(&config::history_path());
                 }
@@ -1463,6 +1509,12 @@ fn worker_loop(
                     });
                 }
             }
+            WorkerCommand::LoadThumbnail { entry_id, path } => {
+                let image = image::open(&path)
+                    .ok()
+                    .map(|img| make_thumbnail_fit(&img.to_rgba8(), 320, 180));
+                send_event(AppEvent::ThumbnailReady { entry_id, image });
+            }
             WorkerCommand::Shutdown => {
                 if let Some(rec) = recorder.take() {
                     let _ = rec.stop();
@@ -1526,13 +1578,46 @@ fn save_rgba_to_path(img: &RgbaImage, path: &Path, jpeg_quality: u8) -> Result<u
 }
 
 fn make_thumbnail(img: &RgbaImage, max_dim: u32) -> RgbaImage {
+    make_thumbnail_fit(img, max_dim, max_dim)
+}
+
+fn make_thumbnail_fit(img: &RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
     let w = img.width();
     let h = img.height();
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
         return RgbaImage::new(64, 64);
     }
-    let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
+    let scale = (max_w as f32 / w as f32)
+        .min(max_h as f32 / h as f32)
+        .min(1.0);
     let tw = (w as f32 * scale).round().max(1.0) as u32;
     let th = (h as f32 * scale).round().max(1.0) as u32;
+    if tw == w && th == h {
+        return img.clone();
+    }
     image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_thumbnail_fit_bounds_landscape_and_portrait_without_upscaling() {
+        let landscape = RgbaImage::new(1920, 1080);
+        let thumb_l = make_thumbnail_fit(&landscape, 320, 180);
+        assert_eq!((thumb_l.width(), thumb_l.height()), (320, 180));
+
+        let portrait = RgbaImage::new(600, 900);
+        let thumb_p = make_thumbnail_fit(&portrait, 320, 180);
+        assert_eq!((thumb_p.width(), thumb_p.height()), (120, 180));
+
+        let small = RgbaImage::new(100, 50);
+        let thumb_s = make_thumbnail_fit(&small, 320, 180);
+        assert_eq!((thumb_s.width(), thumb_s.height()), (100, 50));
+
+        let empty = RgbaImage::new(0, 0);
+        let thumb_e = make_thumbnail_fit(&empty, 320, 180);
+        assert_eq!((thumb_e.width(), thumb_e.height()), (64, 64));
+    }
 }

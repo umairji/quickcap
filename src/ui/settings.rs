@@ -56,9 +56,16 @@ pub enum SettingsAction {
     DeleteEntry(HistoryEntry),
     ExportGifFromEntry(PathBuf),
     ExportWebpFromEntry(PathBuf),
+    RequestThumbnail { entry_id: String, path: PathBuf },
     ResetDefaults,
     TriggerCaptureRegion,
     Close,
+}
+
+enum ThumbnailEntry {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
 }
 
 pub struct SettingsState {
@@ -66,7 +73,7 @@ pub struct SettingsState {
     filter: HistoryFilter,
     capturing_hotkey: Option<HotkeySlot>,
     pub hotkey_warnings: Vec<String>,
-    thumb_cache: HashMap<String, Option<TextureHandle>>,
+    thumb_cache: HashMap<String, ThumbnailEntry>,
     ffmpeg_path_text: String,
     needs_focus: bool,
 }
@@ -106,32 +113,52 @@ impl SettingsState {
         ViewportId::from_hash_of("quickcap_settings_window")
     }
 
-    fn load_thumbnail(
+    pub fn set_thumbnail(
         &mut self,
         ctx: &egui::Context,
+        entry_id: String,
+        image: Option<image::RgbaImage>,
+    ) {
+        let state = match image {
+            Some(img) if img.width() > 0 && img.height() > 0 => {
+                let ci = ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                );
+                let tex =
+                    ctx.load_texture(format!("hist_thumb_{entry_id}"), ci, TextureOptions::LINEAR);
+                ThumbnailEntry::Ready(tex)
+            }
+            _ => ThumbnailEntry::Failed,
+        };
+        self.thumb_cache.insert(entry_id, state);
+    }
+
+    pub fn remove_thumbnail(&mut self, entry_id: &str) {
+        self.thumb_cache.remove(entry_id);
+    }
+
+    fn request_or_get_thumbnail(
+        &mut self,
         entry: &HistoryEntry,
+        actions: &mut Vec<SettingsAction>,
     ) -> Option<(egui::TextureId, Vec2)> {
         if !matches!(entry.kind, CaptureKind::Screenshot) {
             return None;
         }
-        if !self.thumb_cache.contains_key(&entry.id) {
-            let loaded = image::open(&entry.path).ok().map(|img| {
-                let thumb = img.thumbnail(360, 220).to_rgba8();
-                let ci = ColorImage::from_rgba_unmultiplied(
-                    [thumb.width() as usize, thumb.height() as usize],
-                    thumb.as_raw(),
-                );
-                ctx.load_texture(
-                    format!("hist_thumb_{}", entry.id),
-                    ci,
-                    TextureOptions::LINEAR,
-                )
-            });
-            self.thumb_cache.insert(entry.id.clone(), loaded);
+        match self.thumb_cache.get(&entry.id) {
+            Some(ThumbnailEntry::Ready(tex)) => Some((tex.id(), tex.size_vec2())),
+            Some(ThumbnailEntry::Loading | ThumbnailEntry::Failed) => None,
+            None => {
+                self.thumb_cache
+                    .insert(entry.id.clone(), ThumbnailEntry::Loading);
+                actions.push(SettingsAction::RequestThumbnail {
+                    entry_id: entry.id.clone(),
+                    path: entry.path.clone(),
+                });
+                None
+            }
         }
-        self.thumb_cache
-            .get(&entry.id)
-            .and_then(|opt| opt.as_ref().map(|t| (t.id(), t.size_vec2())))
     }
 
     pub fn show(
@@ -238,7 +265,7 @@ impl SettingsState {
                 .show(ctx, |ui| {
                     ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                         SettingsTab::History => {
-                            self.render_history_tab(ctx, ui, history, probe, &mut actions)
+                            self.render_history_tab(ui, history, probe, &mut actions)
                         }
                         SettingsTab::Hotkeys => self.render_hotkeys_tab(ctx, ui, cfg, &mut actions),
                         SettingsTab::Capture => self.render_capture_tab(ui, cfg, &mut actions),
@@ -255,7 +282,6 @@ impl SettingsState {
 
     fn render_history_tab(
         &mut self,
-        ctx: &egui::Context,
         ui: &mut egui::Ui,
         history: &CaptureHistory,
         probe: &ProbeResult,
@@ -328,7 +354,7 @@ impl SettingsState {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_SPACING;
                 for entry in row {
-                    let thumb = self.load_thumbnail(ctx, entry);
+                    let thumb = self.request_or_get_thumbnail(entry, actions);
                     let inner_w = (card_width - 20.0).max(200.0);
                     let thumb_h = (inner_w * 9.0 / 16.0).clamp(110.0, 160.0);
 

@@ -202,16 +202,19 @@ pub fn exclude_window_from_capture(hwnd: isize) -> Result<()> {
 pub const ROOT_WINDOW_TITLE: &str = "QuickCapRootHost";
 
 /// Locates the root host window by title, applies stealth tool-window extended styles
-/// (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`) and `WDA_EXCLUDEFROMCAPTURE`,
+/// (`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`), makes it fully
+/// invisible via `SetLayeredWindowAttributes(LWA_ALPHA, 0)` and `WDA_EXCLUDEFROMCAPTURE`,
 /// and returns its raw `HWND` value so background threads can wake its Win32 message loop.
 pub fn configure_root_host_window(title: &str) -> Option<isize> {
     #[cfg(windows)]
     unsafe {
         use windows::core::HSTRING;
+        use windows::Win32::Foundation::COLORREF;
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            FindWindowW, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+            SetWindowPos, GWL_EXSTYLE, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
         };
 
         let wide_title = HSTRING::from(title);
@@ -222,9 +225,14 @@ pub fn configure_root_host_window(title: &str) -> Option<isize> {
 
         let hwnd_raw = hwnd.0 as isize;
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let stealth_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize;
+        let stealth_bits =
+            (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)
+                as isize;
         let new_ex_style = (ex_style | stealth_bits) & !(WS_EX_APPWINDOW.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+        if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) {
+            tracing::debug!("SetLayeredWindowAttributes on root host returned: {err}");
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -250,8 +258,8 @@ pub fn configure_root_host_window(title: &str) -> Option<isize> {
     }
 }
 
-/// Posts a harmless `WM_NULL` message to the given Win32 `HWND` to forcibly wake `winit`'s
-/// `GetMessageW` event loop when background threads deliver hotkeys, tray clicks, or worker events.
+/// Invalidates the host window client rect and posts a harmless `WM_NULL` message so Windows
+/// immediately schedules `WM_PAINT` / `RedrawRequested` and wakes `winit`'s `GetMessageW` loop.
 pub fn wake_window_message_loop(hwnd_raw: isize) -> bool {
     #[cfg(windows)]
     {
@@ -261,9 +269,12 @@ pub fn wake_window_message_loop(hwnd_raw: isize) -> bool {
         unsafe {
             use core::ffi::c_void;
             use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
             use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
 
-            PostMessageW(HWND(hwnd_raw as *mut c_void), WM_NULL, WPARAM(0), LPARAM(0)).is_ok()
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            let _ = InvalidateRect(hwnd, None, false);
+            PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)).is_ok()
         }
     }
     #[cfg(not(windows))]
