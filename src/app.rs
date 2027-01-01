@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,10 @@ pub struct QuickCapApp {
     hotkeys: Option<HotkeyManager>,
     tray: Option<SystemTray>,
 
+    root_hwnd: Arc<AtomicIsize>,
+    root_initialized: bool,
+    toast_needs_wake: bool,
+
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<AppEvent>,
     wake_rx: Receiver<MainThreadWakeEvent>,
@@ -71,13 +77,15 @@ impl QuickCapApp {
     ) -> Self {
         theme::apply_theme(&cc.egui_ctx);
         let history = CaptureHistory::load_from(&config::history_path());
+        let root_hwnd = Arc::new(AtomicIsize::new(0));
 
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (event_tx, event_rx) = unbounded::<AppEvent>();
         let worker_ctx = cc.egui_ctx.clone();
+        let worker_root_hwnd = Arc::clone(&root_hwnd);
         let worker_handle = std::thread::Builder::new()
             .name("quickcap-worker".to_string())
-            .spawn(move || worker_loop(cmd_rx, event_tx, worker_ctx))
+            .spawn(move || worker_loop(cmd_rx, event_tx, worker_ctx, worker_root_hwnd))
             .ok();
 
         let mut settings = SettingsState::new(&config);
@@ -101,10 +109,11 @@ impl QuickCapApp {
             }
         };
 
-        // Dedicated blocking event listener wakes the hidden root viewport on demand so
-        // Windows offscreen repaint throttling never starves global hotkeys or tray events.
+        // Dedicated blocking event listener posts WM_NULL to QuickCapRootHost and requests an
+        // egui repaint on demand so Windows never starves global hotkeys or tray events.
         let (wake_tx, wake_rx) = unbounded::<MainThreadWakeEvent>();
         let pump_ctx = cc.egui_ctx.clone();
+        let pump_root_hwnd = Arc::clone(&root_hwnd);
         std::thread::Builder::new()
             .name("quickcap-event-pump".into())
             .spawn(move || {
@@ -112,14 +121,22 @@ impl QuickCapApp {
                 let menu_rx = MenuEvent::receiver();
                 let tray_rx = TrayIconEvent::receiver();
 
+                let wake_main = || {
+                    win32::wake_window_message_loop(pump_root_hwnd.load(Ordering::Acquire));
+                    pump_ctx.request_repaint();
+                };
+
                 loop {
                     crossbeam_channel::select! {
                         recv(hk_rx) -> msg => {
                             match msg {
                                 Ok(ev) => {
-                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::Hotkey(ev), || {
-                                        pump_ctx.request_repaint();
-                                    }) {
+                                    tracing::info!(
+                                        event_id = ev.id,
+                                        state = ?ev.state,
+                                        "Event pump received hotkey event"
+                                    );
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::Hotkey(ev), wake_main) {
                                         break;
                                     }
                                 }
@@ -129,9 +146,11 @@ impl QuickCapApp {
                         recv(menu_rx) -> msg => {
                             match msg {
                                 Ok(ev) => {
-                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayMenu(ev), || {
-                                        pump_ctx.request_repaint();
-                                    }) {
+                                    tracing::info!(
+                                        menu_id = ?ev.id,
+                                        "Event pump received tray menu event"
+                                    );
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayMenu(ev), wake_main) {
                                         break;
                                     }
                                 }
@@ -141,9 +160,7 @@ impl QuickCapApp {
                         recv(tray_rx) -> msg => {
                             match msg {
                                 Ok(ev) => {
-                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayIcon(ev), || {
-                                        pump_ctx.request_repaint();
-                                    }) {
+                                    if !forward_wake_event(&wake_tx, MainThreadWakeEvent::TrayIcon(ev), wake_main) {
                                         break;
                                     }
                                 }
@@ -165,6 +182,9 @@ impl QuickCapApp {
             probe: ProbeResult::default(),
             hotkeys,
             tray,
+            root_hwnd,
+            root_initialized: false,
+            toast_needs_wake: false,
             cmd_tx,
             event_rx,
             wake_rx,
@@ -201,6 +221,7 @@ impl QuickCapApp {
             notif,
             self.config.general.toast_duration_secs,
         ));
+        self.toast_needs_wake = true;
     }
 
     fn show_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
@@ -247,6 +268,7 @@ impl QuickCapApp {
         }
         self.settings.request_focus();
         let vid = SettingsState::viewport_id();
+        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
         ctx.request_repaint_of(vid);
         ctx.request_repaint();
@@ -315,8 +337,10 @@ impl QuickCapApp {
                     self.config.capture.show_magnifier,
                 ));
                 let vid = OverlayState::viewport_id();
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
                 ctx.request_repaint_of(vid);
+                ctx.request_repaint();
             }
             Err(err) => self.show_error("Screen Freeze Failed", err.to_string()),
         }
@@ -436,7 +460,17 @@ impl QuickCapApp {
                             .as_ref()
                             .and_then(|mgr| mgr.lookup_action(event.id))
                         {
+                            tracing::info!(
+                                event_id = event.id,
+                                action = ?action,
+                                "Dispatching hotkey event on main thread"
+                            );
                             self.trigger_hotkey(ctx, action);
+                        } else {
+                            tracing::info!(
+                                event_id = event.id,
+                                "Ignoring unregistered hotkey event on main thread"
+                            );
                         }
                     }
                 }
@@ -446,6 +480,11 @@ impl QuickCapApp {
                         .as_ref()
                         .and_then(|t| t.resolve_menu_id(&event.id));
                     if let Some(cmd) = cmd {
+                        tracing::info!(
+                            menu_id = ?event.id,
+                            command = ?cmd,
+                            "Dispatching tray menu command on main thread"
+                        );
                         match cmd {
                             TrayCommand::CaptureFullscreen => self.capture_fullscreen(),
                             TrayCommand::CaptureRegion => {
@@ -471,6 +510,11 @@ impl QuickCapApp {
                                 self.shutdown_cleanly(ctx);
                             }
                         }
+                    } else {
+                        tracing::info!(
+                            menu_id = ?event.id,
+                            "Ignoring unknown tray menu event on main thread"
+                        );
                     }
                 }
                 MainThreadWakeEvent::TrayIcon(event) => {
@@ -568,6 +612,15 @@ impl QuickCapApp {
                     has_audio,
                 } => {
                     self.rec_hud = Some(RecordingHudState::new(encoder, has_audio, region));
+                    let pill_vid = RecordingHudState::pill_viewport_id();
+                    ctx.send_viewport_cmd_to(pill_vid, egui::ViewportCommand::Visible(true));
+                    ctx.request_repaint_of(pill_vid);
+                    if region.is_some() {
+                        let border_vid = RecordingHudState::border_viewport_id();
+                        ctx.send_viewport_cmd_to(border_vid, egui::ViewportCommand::Visible(true));
+                        ctx.request_repaint_of(border_vid);
+                    }
+                    ctx.request_repaint();
                     self.sync_tray_state();
                 }
                 AppEvent::RecordingPauseChanged { paused } => {
@@ -686,6 +739,7 @@ impl QuickCapApp {
             return;
         }
         self.shutting_down = true;
+        self.root_hwnd.store(0, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
@@ -881,6 +935,31 @@ impl eframe::App for QuickCapApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.root_initialized {
+            #[cfg(windows)]
+            {
+                if let Some(hwnd) = win32::configure_root_host_window(win32::ROOT_WINDOW_TITLE) {
+                    self.root_hwnd.store(hwnd, Ordering::Release);
+                    self.root_initialized = true;
+                    tracing::info!(
+                        hwnd = format_args!("0x{hwnd:x}"),
+                        "Configured {} with stealth flags and WDA_EXCLUDEFROMCAPTURE",
+                        win32::ROOT_WINDOW_TITLE
+                    );
+                } else {
+                    tracing::warn!(
+                        "Could not locate {} window on startup frame; will retry",
+                        win32::ROOT_WINDOW_TITLE
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                self.root_initialized = true;
+            }
+        }
+
         self.poll_system_events(ctx);
         if self.shutting_down {
             return;
@@ -1002,6 +1081,12 @@ impl eframe::App for QuickCapApp {
         }
 
         // Floating Toast notification
+        if self.toast_needs_wake && self.toast.is_some() {
+            let vid = ActiveToast::viewport_id();
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
+            ctx.request_repaint_of(vid);
+            self.toast_needs_wake = false;
+        }
         if let Some(mut toast) = self.toast.take() {
             match toast.show(ctx) {
                 Some(ToastAction::Dismiss) => {}
@@ -1049,6 +1134,13 @@ impl eframe::App for QuickCapApp {
                 self.replay_active,
             );
             self.handle_settings_actions(ctx, actions);
+            if self.toast_needs_wake && self.toast.is_some() {
+                let vid = ActiveToast::viewport_id();
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
+                ctx.request_repaint_of(vid);
+                ctx.request_repaint();
+                self.toast_needs_wake = false;
+            }
         }
 
         // Event-driven wakeup is handled by `quickcap-event-pump` and `worker_loop`.
@@ -1063,6 +1155,7 @@ impl eframe::App for QuickCapApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.shutting_down {
             self.shutting_down = true;
+            self.root_hwnd.store(0, Ordering::Release);
             let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
             if let Some(handle) = self.worker_handle.take() {
                 let _ = handle.join();
@@ -1075,10 +1168,13 @@ fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<AppEvent>,
     egui_ctx: egui::Context,
+    root_hwnd: Arc<AtomicIsize>,
 ) {
     let send_event = |ev: AppEvent| {
-        let _ = event_tx.send(ev);
-        egui_ctx.request_repaint();
+        if event_tx.send(ev).is_ok() {
+            win32::wake_window_message_loop(root_hwnd.load(Ordering::Acquire));
+            egui_ctx.request_repaint();
+        }
     };
     let mut recorder: Option<ActiveRecorder> = None;
     let mut replay: Option<ReplayBuffer> = None;

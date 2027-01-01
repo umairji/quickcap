@@ -64,6 +64,14 @@ impl RecordingHudState {
         self.accumulated_secs + cur
     }
 
+    pub fn pill_viewport_id() -> ViewportId {
+        ViewportId::from_hash_of("quickcap_rec_hud_pill")
+    }
+
+    pub fn border_viewport_id() -> ViewportId {
+        ViewportId::from_hash_of("quickcap_rec_region_border")
+    }
+
     pub fn show(&mut self, root_ctx: &egui::Context) -> Option<RecHudAction> {
         let mut action = None;
         let ppp = root_ctx.pixels_per_point().max(1.0);
@@ -86,95 +94,91 @@ impl RecordingHudState {
             .with_taskbar(false)
             .with_active(false);
 
-        root_ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("quickcap_rec_hud_pill"),
-            pill_builder,
-            |ctx, _class| {
-                theme::apply_theme(ctx);
-                if !self.pill_win32_configured
-                    && win32::configure_overlay_window_by_title(HUD_PILL_TITLE, true, false, true)
-                {
-                    self.pill_win32_configured = true;
-                }
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        root_ctx.show_viewport_immediate(Self::pill_viewport_id(), pill_builder, |ctx, _class| {
+            theme::apply_theme(ctx);
+            if !self.pill_win32_configured
+                && win32::configure_overlay_window_by_title(HUD_PILL_TITLE, true, false, true)
+            {
+                self.pill_win32_configured = true;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
-                let elapsed = self.elapsed_secs();
-                let mm = elapsed / 60;
-                let ss = elapsed % 60;
-                let pulse_on =
-                    !self.paused && (self.started_at.elapsed().as_millis() / 500).is_multiple_of(2);
+            let elapsed = self.elapsed_secs();
+            let mm = elapsed / 60;
+            let ss = elapsed % 60;
+            let pulse_on =
+                !self.paused && (self.started_at.elapsed().as_millis() / 500).is_multiple_of(2);
 
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
-                            .stroke(Stroke::new(
-                                1.5_f32,
-                                if self.paused {
-                                    theme::WARNING
-                                } else {
-                                    theme::DANGER
-                                },
-                            ))
-                            .rounding(theme::pill_rounding())
-                            .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                            let dot_color = if self.paused {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                        .stroke(Stroke::new(
+                            1.5_f32,
+                            if self.paused {
                                 theme::WARNING
-                            } else if pulse_on {
-                                theme::DANGER
                             } else {
-                                Color32::from_rgb(127, 29, 29)
-                            };
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 5.0, dot_color);
+                                theme::DANGER
+                            },
+                        ))
+                        .rounding(theme::pill_rounding())
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                        let dot_color = if self.paused {
+                            theme::WARNING
+                        } else if pulse_on {
+                            theme::DANGER
+                        } else {
+                            Color32::from_rgb(127, 29, 29)
+                        };
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 5.0, dot_color);
 
-                            ui.label(
-                                egui::RichText::new(format!("{mm:02}:{ss:02}"))
-                                    .font(FontId::monospace(14.5))
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            )
-                            .on_hover_text(format!("Encoder: {}", self.encoder));
+                        ui.label(
+                            egui::RichText::new(format!("{mm:02}:{ss:02}"))
+                                .font(FontId::monospace(14.5))
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .on_hover_text(format!("Encoder: {}", self.encoder));
 
-                            ui.separator();
+                        ui.separator();
 
-                            let pause_lbl = if self.paused { "Resume" } else { "Pause" };
-                            if ui.small_button(pause_lbl).clicked() {
-                                action = Some(RecHudAction::TogglePause);
+                        let pause_lbl = if self.paused { "Resume" } else { "Pause" };
+                        if ui.small_button(pause_lbl).clicked() {
+                            action = Some(RecHudAction::TogglePause);
+                        }
+
+                        if self.has_audio {
+                            let mute_lbl = if self.muted { "Unmute" } else { "Mute" };
+                            if ui.small_button(mute_lbl).clicked() {
+                                action = Some(RecHudAction::ToggleMute);
                             }
+                        }
 
-                            if self.has_audio {
-                                let mute_lbl = if self.muted { "Unmute" } else { "Mute" };
-                                if ui.small_button(mute_lbl).clicked() {
-                                    action = Some(RecHudAction::ToggleMute);
-                                }
-                            }
+                        let stop_btn = egui::Button::new(
+                            egui::RichText::new("Stop").color(Color32::WHITE).strong(),
+                        )
+                        .fill(theme::DANGER)
+                        .rounding(theme::button_rounding());
+                        if ui.add(stop_btn).clicked() {
+                            action = Some(RecHudAction::Stop);
+                        }
 
-                            let stop_btn = egui::Button::new(
-                                egui::RichText::new("Stop").color(Color32::WHITE).strong(),
-                            )
-                            .fill(theme::DANGER)
-                            .rounding(theme::button_rounding());
-                            if ui.add(stop_btn).clicked() {
-                                action = Some(RecHudAction::Stop);
-                            }
-
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Cancel & discard")
-                                .clicked()
-                            {
-                                action = Some(RecHudAction::Cancel);
-                            }
-                        });
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Cancel & discard")
+                            .clicked()
+                        {
+                            action = Some(RecHudAction::Cancel);
+                        }
                     });
-            },
-        );
+                });
+        });
 
         // 2. Non-interactive 2px red border around custom recording region
         if let Some(region) = self.region {
@@ -197,7 +201,7 @@ impl RecordingHudState {
                 .with_active(false);
 
             root_ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("quickcap_rec_region_border"),
+                Self::border_viewport_id(),
                 border_builder,
                 |ctx, _class| {
                     if !self.border_win32_configured

@@ -81,16 +81,21 @@ fn main() -> eframe::Result<()> {
         tracing::warn!("Could not ensure output directories: {err}");
     }
 
-    // Root viewport stays invisible/offscreen so QuickCap lives silently in the system tray.
+    // Keep the root viewport technically visible to DWM as an invisible 1x1 offscreen tool
+    // window so Windows never stalls WM_PAINT / RedrawRequested delivery (emilk/egui#5229).
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(win32::ROOT_WINDOW_TITLE)
+        .with_visible(true)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_inner_size([1.0, 1.0])
+        .with_position([-32000.0, -32000.0])
+        .with_taskbar(false)
+        .with_mouse_passthrough(true)
+        .with_active(false);
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("QuickCap")
-            .with_inner_size([1.0, 1.0])
-            .with_position([-32000.0, -32000.0])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_visible(false)
-            .with_taskbar(false),
+        viewport,
         ..Default::default()
     };
 
